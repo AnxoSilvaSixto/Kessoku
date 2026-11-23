@@ -187,7 +187,9 @@ foreach(_suite IN ITEMS
         set_tests_properties(${_suite} PROPERTIES
             FAIL_REGULAR_EXPRESSION "SKIP:")
     else()
+        # Must match kSkipExitCode in tests/shared/test_skip.h. A suite that
+        # skipped and also failed returns 1, so this cannot hide a failure.
         set_tests_properties(${_suite} PROPERTIES
-            SKIP_REGULAR_EXPRESSION "SKIP:")
+            SKIP_RETURN_CODE 77)
     endif()
 endforeach()

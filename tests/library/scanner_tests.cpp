@@ -196,7 +196,7 @@ int main() {
             DeleteFileW(junctionPath.c_str());
             RemoveDirectoryW(junctionPath.c_str());
         } else {
-            printf("SKIP: junction test (could not create junction)\n");
+            ReportSkip("SKIP: junction test (could not create junction)\n");
         }
 
         RemoveTempDir(outsideDir);
@@ -240,7 +240,7 @@ int main() {
                   "file symlink in skipped with correct reason");
             DeleteFileW(symlinkPath.c_str());
         } else {
-            printf("SKIP: symlink test (requires Dev Mode or elevation)\n");
+            ReportSkip("SKIP: symlink test (requires Dev Mode or elevation)\n");
         }
 
         RemoveTempDir(root);
@@ -358,7 +358,7 @@ int main() {
             DeleteFileW(brokenJunction.c_str());
             RemoveDirectoryW(brokenJunction.c_str());
         } else {
-            printf("SKIP: broken junction test (could not create)\n");
+            ReportSkip("SKIP: broken junction test (could not create)\n");
         }
 
         RemoveTempDir(root);
@@ -405,7 +405,7 @@ int main() {
             DeleteFileW(cycleJunction.c_str());
             RemoveDirectoryW(cycleJunction.c_str());
         } else {
-            printf("SKIP: cycle junction test (could not create junction)\n");
+            ReportSkip("SKIP: cycle junction test (could not create junction)\n");
         }
         RemoveTempDir(root);
     }
@@ -582,7 +582,7 @@ int main() {
                   "inside-root junction appears in skipped");
             RemoveDirectoryW(insideJunction.c_str());
         } else {
-            printf("SKIP: inside-root junction test (could not create)\n");
+            ReportSkip("SKIP: inside-root junction test (could not create)\n");
         }
 
         RemoveTempDir(root);
@@ -629,7 +629,7 @@ int main() {
                   "inside file symlink appears in skipped");
             DeleteFileW(linkFile.c_str());
         } else {
-            printf("SKIP: inside file symlink test "
+            ReportSkip("SKIP: inside file symlink test "
                    "(requires Dev Mode or elevation)\n");
         }
 
@@ -638,5 +638,5 @@ int main() {
     printf("\n");
 
     std::wprintf(L"=== Results: %d failures ===\n", gFailures);
-    return gFailures;
+    return SuiteExitCode(gFailures);
 }

@@ -4,7 +4,9 @@
 #include <string_view>
 #include <vector>
 
-// Test helpers shared between library_root_tests and scanner_tests.
+#include "test_skip.h"
+
+// Test helpers shared between the test suites.
 
 std::wstring CreateTempDir(std::wstring_view prefix);
 

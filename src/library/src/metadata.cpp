@@ -23,8 +23,9 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <exception>
+#include <limits>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -49,7 +50,29 @@ public:
             return {};
         }
 
-        std::vector<char> buffer(length);
+        // Mirror TagLib's FileStream: reads larger than its 1 KiB internal
+        // buffer are clamped to the stream length before allocating. TagLib's
+        // callers rely on that (ID3v2 passes a 28-bit tag size and FLAC a
+        // 24-bit block length straight from the file), so a malformed header
+        // must not turn a small file into a large zero-filled allocation.
+        constexpr size_t kInternalBufferSize = 1024;
+        if (length > kInternalBufferSize) {
+            const TagLib::offset_t streamLength = this->length();
+            if (streamLength >= 0 &&
+                length > static_cast<size_t>(streamLength)) {
+                length = static_cast<size_t>(streamLength);
+            }
+        }
+
+        // ByteVector sizes are 32-bit; clamp before allocating so the read
+        // loop cannot outrun the buffer on files larger than 4 GiB.
+        constexpr size_t kMaxVectorSize =
+            static_cast<size_t>(std::numeric_limits<unsigned int>::max());
+        if (length > kMaxVectorSize) {
+            length = kMaxVectorSize;
+        }
+
+        TagLib::ByteVector buffer(static_cast<unsigned int>(length));
         size_t total = 0;
         while (total < length) {
             const DWORD request = static_cast<DWORD>(
@@ -62,8 +85,8 @@ public:
             }
             total += read;
         }
-        return TagLib::ByteVector(buffer.data(),
-                                  static_cast<unsigned int>(total));
+        buffer.resize(static_cast<unsigned int>(total));
+        return buffer;
     }
 
     void writeBlock(const TagLib::ByteVector& /*data*/) override {}
@@ -218,11 +241,26 @@ std::string UnreadableMessage(const std::filesystem::path& filePath) {
 
 } // namespace
 
+namespace kessoku::library::detail {
+
+// Test seam: exercises the same stream implementation metadata parsing uses,
+// so the read clamp can be checked without a multi-hundred-megabyte fixture.
+// Declared only by metadata_tests.
+TagLib::ByteVector ReadHandleStreamBlockForTest(void* handle, size_t length,
+                                                uint64_t offset) {
+    HandleStream stream(handle, L"");
+    stream.seek(static_cast<TagLib::offset_t>(offset),
+                HandleStream::Beginning);
+    return stream.readBlock(length);
+}
+
+} // namespace kessoku::library::detail
+
 namespace kessoku::library {
 
 namespace {
 
-core::Result<TrackMetadata> ReadTrackMetadataImpl(
+core::Result<TrackMetadata> ReadTrackMetadataUnchecked(
     const std::filesystem::path& filePath,
     const core::LibraryRoot* root) {
     // One open, one containment decision, and every later read from that
@@ -339,6 +377,23 @@ core::Result<TrackMetadata> ReadTrackMetadataImpl(
     }
 
     return core::Result<TrackMetadata>::Ok(std::move(meta));
+}
+
+// Per-file boundary: TagLib and the standard library can throw on malformed
+// or hostile input (a declared tag size large enough to fail an allocation,
+// for example). One unreadable file must not escape and fail the whole scan.
+core::Result<TrackMetadata> ReadTrackMetadataImpl(
+    const std::filesystem::path& filePath,
+    const core::LibraryRoot* root) {
+    try {
+        return ReadTrackMetadataUnchecked(filePath, root);
+    } catch (const std::exception&) {
+        return core::Result<TrackMetadata>::Err(
+            core::ErrorCode::UnknownError, UnreadableMessage(filePath));
+    } catch (...) {
+        return core::Result<TrackMetadata>::Err(
+            core::ErrorCode::UnknownError, UnreadableMessage(filePath));
+    }
 }
 
 } // namespace

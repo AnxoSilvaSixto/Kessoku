@@ -1,5 +1,6 @@
 #include "kessoku/library/metadata.h"
 
+#include "kessoku/core/file_handle.h"
 #include "kessoku/core/library_root.h"
 
 #include "test_helpers.h"
@@ -21,6 +22,7 @@
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -311,6 +313,43 @@ std::vector<unsigned char> ReadFileBytes(std::wstring_view path) {
     return data;
 }
 
+namespace kessoku::library::detail {
+TagLib::ByteVector ReadHandleStreamBlockForTest(void* handle, size_t length,
+                                                uint64_t offset);
+}
+
+void TestHandleStreamReadClamp(std::wstring_view root) {
+    const std::wstring path = CreateMinimalWav(root, L"stream_clamp.wav");
+    Check(!path.empty(), "stream clamp WAV created");
+    if (path.empty()) {
+        return;
+    }
+
+    auto opened = kessoku::core::FileHandle::Open(path);
+    Check(opened.IsOk(), "stream clamp WAV opened");
+    if (opened.IsErr()) {
+        return;
+    }
+
+    const uint64_t fileSize = std::filesystem::file_size(path);
+    const TagLib::ByteVector clamped =
+        kessoku::library::detail::ReadHandleStreamBlockForTest(
+            opened.Value().get(),
+            (std::numeric_limits<size_t>::max)(), 0);
+    Check(clamped.size() == static_cast<unsigned int>(fileSize),
+          "readBlock clamps a huge request to the file size");
+
+    const TagLib::ByteVector pastEnd =
+        kessoku::library::detail::ReadHandleStreamBlockForTest(
+            opened.Value().get(), 64, fileSize);
+    Check(pastEnd.size() == 0, "readBlock past EOF returns no bytes");
+
+    const TagLib::ByteVector tail =
+        kessoku::library::detail::ReadHandleStreamBlockForTest(
+            opened.Value().get(), 64, fileSize - 10);
+    Check(tail.size() == 10, "readBlock stops at EOF");
+}
+
 int main() {
     std::wprintf(L"=== Metadata Tests ===\n\n");
 
@@ -330,6 +369,9 @@ int main() {
         fprintf(stderr, "FATAL: Could not create test root\n");
         return 1;
     }
+
+    TestHandleStreamReadClamp(root);
+    printf("\n");
 
     // ================================================================
     // Test 1: FLAC with all four fields populated
@@ -923,7 +965,7 @@ int main() {
                           "symlink");
                     DeleteFileW(linkPath.c_str());
                 } else {
-                    printf("SKIP: metadata symlink containment "
+                    ReportSkip("SKIP: metadata symlink containment "
                            "(requires Dev Mode or elevation)\n");
                 }
 
@@ -943,5 +985,5 @@ int main() {
 
     std::wprintf(L"=== Results: %d failures ===\n", gFailures);
     RemoveTempDir(root);
-    return gFailures;
+    return SuiteExitCode(gFailures);
 }

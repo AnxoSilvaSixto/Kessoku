@@ -3,6 +3,8 @@
 #include "kessoku/audio/wav_format.h"
 #include "kessoku/core/library_root.h"
 
+#include "test_skip.h"
+
 #include <windows.h>
 
 #include <mmdeviceapi.h>
@@ -602,7 +604,7 @@ void RunLargeDataChunkTest() {
         auto result = kessoku::audio::Player::Create(wavPath);
         if (result.IsErr() &&
             IsEnvironmentSkipCode(result.GetError().code)) {
-            printf("SKIP: large-data-chunk test "
+            ReportSkip("SKIP: large-data-chunk test "
                    "(no compatible exclusive-mode audio device)\n");
         } else {
             CHECK(result.IsOk(),
@@ -707,7 +709,7 @@ void RunComApartmentOwnershipTest() {
     // outright; otherwise the precondition cannot be established.
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (hr != S_OK) {
-        printf("SKIP: COM ownership test "
+        ReportSkip("SKIP: COM ownership test "
                "(thread already COM-initialized)\n");
         CleanupTempWav(wavPath);
         return;
@@ -716,7 +718,7 @@ void RunComApartmentOwnershipTest() {
     auto result = kessoku::audio::Player::Create(wavPath);
     if (result.IsErr()) {
         if (IsEnvironmentSkipCode(result.GetError().code)) {
-            printf("SKIP: COM ownership test "
+            ReportSkip("SKIP: COM ownership test "
                    "(no compatible exclusive-mode audio device)\n");
         } else {
             CHECK(result.IsOk(),
@@ -827,7 +829,7 @@ void RunPrematureFlacEndTest() {
         auto result = kessoku::audio::Player::Create(flacPath);
         if (result.IsErr() &&
             IsEnvironmentSkipCode(result.GetError().code)) {
-            printf("SKIP: premature FLAC end test "
+            ReportSkip("SKIP: premature FLAC end test "
                    "(no compatible exclusive-mode audio device)\n");
         } else {
             CHECK(result.IsOk(),
@@ -921,7 +923,7 @@ void RunWavTruncatedAfterCreateTest() {
 
     auto result = kessoku::audio::Player::Create(wavPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
-        printf("SKIP: post-create truncation test "
+        ReportSkip("SKIP: post-create truncation test "
                "(no compatible exclusive-mode audio device)\n");
     } else {
         CHECK(result.IsOk(), "Player::Create succeeds before truncation");
@@ -975,7 +977,7 @@ void RunFlacSeekToEndTest() {
 
     auto result = kessoku::audio::Player::Create(flacPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
-        printf("SKIP: FLAC seek-to-end test "
+        ReportSkip("SKIP: FLAC seek-to-end test "
                "(no compatible exclusive-mode audio device)\n");
     } else {
         CHECK(result.IsOk(), "Player::Create for FLAC seek-to-end test");
@@ -1028,7 +1030,7 @@ void RunPauseAtEndOfStreamTest() {
         auto result = kessoku::audio::Player::Create(wavPath);
         if (result.IsErr()) {
             if (IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: pause-at-EOS test "
+                ReportSkip("SKIP: pause-at-EOS test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for pause-at-EOS test");
@@ -1055,7 +1057,7 @@ void RunPauseAtEndOfStreamTest() {
                 break;
             }
             if (state == kessoku::audio::PlaybackState::DeviceLost) {
-                printf("SKIP: pause-at-EOS test (device lost)\n");
+                ReportSkip("SKIP: pause-at-EOS test (device lost)\n");
                 skip = true;
                 break;
             }
@@ -1078,7 +1080,7 @@ void RunPauseAtEndOfStreamTest() {
             }
             if (player.GetState() ==
                 kessoku::audio::PlaybackState::DeviceLost) {
-                printf("SKIP: pause-at-EOS test (device lost)\n");
+                ReportSkip("SKIP: pause-at-EOS test (device lost)\n");
                 skip = true;
                 break;
             }
@@ -1102,7 +1104,7 @@ void RunPauseAtEndOfStreamTest() {
                     break;
                 }
                 if (state == kessoku::audio::PlaybackState::DeviceLost) {
-                    printf("SKIP: pause-at-EOS test (device lost)\n");
+                    ReportSkip("SKIP: pause-at-EOS test (device lost)\n");
                     skip = true;
                     break;
                 }
@@ -1141,7 +1143,7 @@ void RunFlacSeekFailureTest() {
 
     auto result = kessoku::audio::Player::Create(flacPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
-        printf("SKIP: FLAC seek-failure test "
+        ReportSkip("SKIP: FLAC seek-failure test "
                "(no compatible exclusive-mode audio device)\n");
     } else {
         CHECK(result.IsOk(), "Player::Create for FLAC seek-failure test");
@@ -1239,7 +1241,7 @@ void RunFlacSeekRestoreFailureTest() {
 
     auto result = kessoku::audio::Player::Create(flacPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
-        printf("SKIP: FLAC seek-restore test "
+        ReportSkip("SKIP: FLAC seek-restore test "
                "(no compatible exclusive-mode audio device)\n");
     } else {
         CHECK(result.IsOk(), "Player::Create for FLAC seek-restore test");
@@ -1279,14 +1281,14 @@ void RunInvalidInputTests() {
     wchar_t buf[MAX_PATH]{};
     const DWORD len = GetTempPathW(MAX_PATH, buf);
     if (len == 0 || len > MAX_PATH) {
-        printf("SKIP: invalid-input tests (no temp path)\n");
+        ReportSkip("SKIP: invalid-input tests (no temp path)\n");
         return;
     }
     const std::wstring dir =
         std::wstring(buf) + L"\\kessoku_test_player_invalid_";
     if (!CreateDirectoryW(dir.c_str(), nullptr) &&
         GetLastError() != ERROR_ALREADY_EXISTS) {
-        printf("SKIP: invalid-input tests (could not create temp directory)\n");
+        ReportSkip("SKIP: invalid-input tests (could not create temp directory)\n");
         return;
     }
 
@@ -1523,7 +1525,7 @@ void RunInvalidInputTests() {
                       __func__, __LINE__);
                 DeleteFileW(linkPath.c_str());
             } else {
-                printf("SKIP: player symlink containment "
+                ReportSkip("SKIP: player symlink containment "
                        "(requires Dev Mode or elevation)\n");
             }
 
@@ -1536,7 +1538,7 @@ void RunInvalidInputTests() {
                 rootResult.Value(), insideWav);
             if (inside.IsErr() &&
                 IsEnvironmentSkipCode(inside.GetError().code)) {
-                printf("SKIP: player root-overload playback "
+                ReportSkip("SKIP: player root-overload playback "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 Check(inside.IsOk(),
@@ -1549,7 +1551,7 @@ void RunInvalidInputTests() {
         }
         DeleteFileW(outsideWav.c_str());
     } else {
-        printf("SKIP: player containment tests "
+        ReportSkip("SKIP: player containment tests "
                "(could not create directory)\n");
     }
 
@@ -1574,7 +1576,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: WAV lifecycle test "
+                ReportSkip("SKIP: WAV lifecycle test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -1732,7 +1734,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: WAV state test "
+                ReportSkip("SKIP: WAV state test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for state test");
@@ -1789,7 +1791,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: WAV position test "
+                ReportSkip("SKIP: WAV position test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for position test");
@@ -1825,7 +1827,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: WAV seek test "
+                ReportSkip("SKIP: WAV seek test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for seek test");
@@ -1885,7 +1887,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: device-loss test "
+                ReportSkip("SKIP: device-loss test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for device loss test");
@@ -1894,7 +1896,7 @@ int main() {
             if (result.IsOk()) {
                 auto player = std::move(result.Value());
 
-                printf("SKIP: device-loss coverage (no seam to drive Player "
+                ReportSkip("SKIP: device-loss coverage (no seam to drive Player "
                        "into DeviceLost without real hardware manipulation)\n");
 
                 (void)player.Stop();
@@ -1914,7 +1916,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: idempotent-stop test "
+                ReportSkip("SKIP: idempotent-stop test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -2156,7 +2158,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: FLAC lifecycle test "
+                ReportSkip("SKIP: FLAC lifecycle test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -2192,7 +2194,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: FLAC state test "
+                ReportSkip("SKIP: FLAC state test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for FLAC state test");
@@ -2247,7 +2249,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: FLAC seek test "
+                ReportSkip("SKIP: FLAC seek test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for FLAC seek test");
@@ -2370,7 +2372,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: replay test "
+                ReportSkip("SKIP: replay test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for replay test");
@@ -2419,7 +2421,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: paused-replay test "
+                ReportSkip("SKIP: paused-replay test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -2466,7 +2468,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: long-pause test "
+                ReportSkip("SKIP: long-pause test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(), "Player::Create for long-pause test");
@@ -2563,7 +2565,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: decode-error test "
+                ReportSkip("SKIP: decode-error test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -2706,7 +2708,7 @@ int main() {
         UINT32 bufFrames = 0;
         if (!QueryExclusiveBufferFrames(kRate, kBits, kCh, bufFrames) ||
             bufFrames == 0) {
-            printf("SKIP: misaligned-tail test "
+            ReportSkip("SKIP: misaligned-tail test "
                    "(no compatible exclusive-mode audio device)\n");
         } else {
             printf("[info] Test22 exclusive buffer=%u frames\n", bufFrames);
@@ -2734,7 +2736,7 @@ int main() {
                     auto result = kessoku::audio::Player::Create(wavPath);
                     if (result.IsErr() &&
                         IsEnvironmentSkipCode(result.GetError().code)) {
-                        printf("SKIP: misaligned-WAV test "
+                        ReportSkip("SKIP: misaligned-WAV test "
                                "(no compatible exclusive-mode audio device)\n");
                     } else {
                         CHECK(result.IsOk(),
@@ -2780,7 +2782,7 @@ int main() {
                     auto result = kessoku::audio::Player::Create(flacPath);
                     if (result.IsErr() &&
                         IsEnvironmentSkipCode(result.GetError().code)) {
-                        printf("SKIP: misaligned-FLAC test "
+                        ReportSkip("SKIP: misaligned-FLAC test "
                                "(no compatible exclusive-mode audio device)\n");
                     } else {
                         CHECK(result.IsOk(),
@@ -2826,7 +2828,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: WAV paused-seek test "
+                ReportSkip("SKIP: WAV paused-seek test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -2890,7 +2892,7 @@ int main() {
             auto result = kessoku::audio::Player::Create(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
-                printf("SKIP: FLAC paused-seek test "
+                ReportSkip("SKIP: FLAC paused-seek test "
                        "(no compatible exclusive-mode audio device)\n");
             } else {
                 CHECK(result.IsOk(),
@@ -2970,5 +2972,5 @@ int main() {
     RunFlacSeekRestoreFailureTest();
 
     std::wprintf(L"\n=== Results: %d failures ===\n", gFailures);
-    return gFailures;
+    return SuiteExitCode(gFailures);
 }

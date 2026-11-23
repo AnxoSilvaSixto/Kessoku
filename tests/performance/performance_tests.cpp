@@ -261,7 +261,7 @@ void Report(const char* name, int iterations, Fn&& action) {
     const double ms = MeasureWorstMs(iterations, action);
     const bool measuredOk = ms <= kDohertyThresholdMs;
     if (!kEnforceDohertyThreshold) {
-        printf("SKIP: %-48s %8.2f ms (ASan build, Doherty budget not "
+        ReportSkip("SKIP: %-48s %8.2f ms (ASan build, Doherty budget not "
                "enforced)\n",
                name, ms);
         return;
@@ -800,5 +800,5 @@ int main() {
     printf("\n");
 
     std::wprintf(L"=== Results: %d failures ===\n", gFailures);
-    return gFailures == 0 ? 0 : 1;
+    return SuiteExitCode(gFailures);
 }

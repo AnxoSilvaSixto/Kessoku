@@ -1,6 +1,8 @@
 #include "kessoku/core/file_handle.h"
 #include "kessoku/core/library_root.h"
 
+#include "test_skip.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -240,7 +242,7 @@ int main() {
               __LINE__);
         RemoveDirectoryW(siblingDir.c_str());
     } else {
-        printf("SKIP: same-drive sibling test (could not create directory)\n");
+        ReportSkip("SKIP: same-drive sibling test (could not create directory)\n");
     }
 
     // (e) A different-drive-letter-form path that does not exist on this
@@ -312,9 +314,9 @@ int main() {
             if (gle == ERROR_PRIVILEGE_NOT_HELD) {
                 // mklink /J normally needs neither elevation nor Developer
                 // Mode, so this only records an environment refusal.
-                printf("SKIP: junction test (environment refused mklink /J)\n");
+                ReportSkip("SKIP: junction test (environment refused mklink /J)\n");
             } else {
-                printf("SKIP: could not create junction\n");
+                ReportSkip("SKIP: could not create junction\n");
             }
         }
     }
@@ -336,7 +338,7 @@ int main() {
               __func__, __LINE__);
         DeleteFileW(symlinkPath.c_str());
     } else {
-        printf("SKIP: could not create symlink (requires Dev Mode or elevation)\n");
+        ReportSkip("SKIP: could not create symlink (requires Dev Mode or elevation)\n");
     }
 
     // (j) A path that IS inside the root but with different letter casing -> true
@@ -377,7 +379,7 @@ int main() {
                   "directory directly under a volume root");
         }
     } else {
-        printf("SKIP: volume-root containment test "
+        ReportSkip("SKIP: volume-root containment test "
                "(GetWindowsDirectoryW failed)\n");
     }
 
@@ -482,10 +484,10 @@ int main() {
             CHECK(libRoot.Contains(unicodeFile),
                   "Unicode path inside root is accepted");
         } else {
-            printf("SKIP: Unicode file test (could not create file)\n");
+            ReportSkip("SKIP: Unicode file test (could not create file)\n");
         }
     } else {
-        printf("SKIP: Unicode directory test (could not create directory)\n");
+        ReportSkip("SKIP: Unicode directory test (could not create directory)\n");
     }
 
     // (v) A junction inside the root pointing to another directory inside
@@ -513,7 +515,7 @@ int main() {
             }
             RemoveDirectoryW(insideJunction.c_str());
         } else {
-            printf("SKIP: inside-root junction test (could not create)\n");
+            ReportSkip("SKIP: inside-root junction test (could not create)\n");
         }
     }
 
@@ -601,5 +603,5 @@ int main() {
     DeleteFileW((tempDir + L"\\kessoku_symlink_target.flac").c_str());
 
     std::wprintf(L"\n=== Results: %d failures ===\n", gFailures);
-    return gFailures;
+    return SuiteExitCode(gFailures);
 }

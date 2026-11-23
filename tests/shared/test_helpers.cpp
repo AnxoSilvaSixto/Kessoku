@@ -2,12 +2,15 @@
 
 #include <windows.h>
 
+#include <cstdarg>
 #include <cstdio>
 #include <filesystem>
 #include <system_error>
 #include <vector>
 
 namespace {
+
+int gSkippedTests = 0;
 
 std::wstring GetTempParent() {
     wchar_t buf[MAX_PATH]{};
@@ -17,6 +20,21 @@ std::wstring GetTempParent() {
 }
 
 } // namespace
+
+void ReportSkip(const char* format, ...) {
+    ++gSkippedTests;
+    va_list args;
+    va_start(args, format);
+    std::vprintf(format, args);
+    va_end(args);
+}
+
+int SuiteExitCode(int failures) {
+    if (failures != 0) {
+        return 1;
+    }
+    return gSkippedTests > 0 ? kSkipExitCode : 0;
+}
 
 std::wstring CreateTempDir(std::wstring_view prefix) {
     std::wstring tempParent = GetTempParent();

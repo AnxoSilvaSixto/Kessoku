@@ -209,5 +209,5 @@ int main() {
     TestRandomProperties();
 
     std::wprintf(L"\n=== Results: %d failures ===\n", gFailures);
-    return gFailures;
+    return gFailures == 0 ? 0 : 1;
 }
