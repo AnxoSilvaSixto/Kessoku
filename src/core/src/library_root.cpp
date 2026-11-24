@@ -88,6 +88,8 @@ bool StringStartsWithOrdinalIAscii(std::wstring_view haystack,
     return true;
 }
 
+} // namespace
+
 // Network shares are outside this app's local-only scope. UNC roots
 // (\\server\share) and their extended forms (\\?\UNC\server\share and
 // \??\UNC\server\share) must be rejected before they can be normalized into
@@ -122,8 +124,6 @@ bool IsNetworkPath(std::wstring_view path) {
 
     return true;
 }
-
-} // namespace
 
 Result<LibraryRoot> LibraryRoot::Create(std::wstring_view selectedPath) {
     // The boundary must be anchored to an absolute location. A relative

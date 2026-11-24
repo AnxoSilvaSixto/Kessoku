@@ -271,6 +271,24 @@ int main() {
     std::wstring uncPath = L"\\\\server\\share\\file.flac";
     CHECK(!libRoot.Contains(uncPath), "nonexistent UNC-form path -> false");
 
+    // The handle-bound path must refuse a UNC spelling before CreateFileW can
+    // attempt network I/O, rather than after a share lookup fails.
+    auto uncHandle =
+        kessoku::core::FileHandle::OpenContained(libRoot, uncPath);
+    CHECK(uncHandle.IsErr() &&
+              uncHandle.GetError().code ==
+                  kessoku::core::ErrorCode::InvalidPath,
+          "OpenContained rejects a UNC path before opening it");
+
+    // Forward-slash spellings reach CreateFileW as a share too, so the same
+    // pre-filter has to catch them.
+    auto forwardUncHandle = kessoku::core::FileHandle::OpenContained(
+        libRoot, L"//server/share/file.flac");
+    CHECK(forwardUncHandle.IsErr() &&
+              forwardUncHandle.GetError().code ==
+                  kessoku::core::ErrorCode::InvalidPath,
+          "OpenContained rejects a forward-slash UNC path");
+
     // (g) A sibling whose name has the root's name as a string prefix -> false
     std::wstring rootBasename = root.substr(root.find_last_of(L'\\') + 1);
     std::wstring siblingWithPrefix = tempDir + L"\\" +

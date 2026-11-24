@@ -2,8 +2,14 @@
 
 #include "kessoku/core/result.h"
 #include <string>
+#include <string_view>
 
 namespace kessoku::core {
+
+// True for UNC spellings (\\server\share, \\?\UNC\..., \??\UNC\...), with
+// either separator. Used to reject a network path before CreateFileW can
+// perform I/O on it; the post-open, handle-bound check remains authoritative.
+bool IsNetworkPath(std::wstring_view path);
 
 class LibraryRoot {
 public:

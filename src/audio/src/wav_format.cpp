@@ -114,12 +114,21 @@ std::string ParseWavChunks(HANDLE file, bool requireData, ParsedWav& out) {
     // trusted. The actual stream length is what every chunk range is checked
     // against instead.
     uint64_t cursor = sizeof(RiffHeader);
+    // Each iteration performs two syscalls (seek and read), so a file made of
+    // millions of empty chunks could stall the scan. TagLib master caps its
+    // RIFF chunk walk at 50,000; the pinned 2.3.1 does not, so the bound is
+    // applied here, in front of it.
+    constexpr uint32_t kMaxChunks = 50000;
+    uint32_t chunkCount = 0;
     while (true) {
         if (cursor == fileEnd) {
             break; // clean end of file between chunks
         }
         if (cursor > fileEnd) {
             return "Invalid WAV file: cannot locate chunk";
+        }
+        if (++chunkCount > kMaxChunks) {
+            return "Invalid WAV file: too many chunks";
         }
 
         ChunkHeader chunk;

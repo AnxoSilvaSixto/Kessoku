@@ -82,6 +82,16 @@ Result<FileHandle> FileHandle::Open(std::wstring_view path) {
 
 Result<FileHandle> FileHandle::OpenContained(const LibraryRoot& root,
                                              std::wstring_view path) {
+    // Reject network spellings before CreateFileW. Opening \\server\share
+    // would perform network I/O (and could block) before the post-open
+    // containment check could refuse it. This is a lexical pre-filter only:
+    // the handle-bound check below stays authoritative, and it alone decides
+    // whether the opened file is inside the root.
+    if (IsNetworkPath(path)) {
+        return Result<FileHandle>::Err(ErrorCode::InvalidPath,
+                                       "Path is a network path");
+    }
+
     Result<FileHandle> opened = Open(path);
     if (opened.IsErr()) {
         return opened;
@@ -108,7 +118,10 @@ bool FileHandle::FinalPath(std::wstring& out) const {
         return false;
     }
 
-    std::array<WCHAR, kPathBufferSize> buffer{};
+    // Not value-initialized: GetFinalPathNameByHandleW writes the characters
+    // and reports how many, and only those are read. Zeroing 64 KB here runs
+    // twice per track on the launch path.
+    std::array<WCHAR, kPathBufferSize> buffer;
     const DWORD length = GetFinalPathNameByHandleW(
         static_cast<HANDLE>(handle_), buffer.data(),
         static_cast<DWORD>(buffer.size()),
