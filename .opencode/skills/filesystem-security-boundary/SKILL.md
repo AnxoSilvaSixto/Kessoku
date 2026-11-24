@@ -25,9 +25,13 @@ A containment check followed by a fresh open is still a check-then-open race: th
 1. Open the file once with `CreateFileW` and keep the handle.
 2. Resolve the final path from that exact handle with `GetFinalPathNameByHandleW`.
 3. Compare the resolved path against the canonical root (`LibraryRoot::ContainsResolvedPath`).
-4. Parse metadata and play from the same handle; duplicate it when a decoder needs its own handle.
+4. Parse metadata and play from the same handle; duplicate it when a decoder needs its own handle. A duplicate is not an independent reader: it shares the kernel file object's file position with the original, so every read must seek absolutely (and seeks must be serialized) or the duplicate must come from `ReOpenFile`.
 
-Use `FileHandle::OpenContained(root, path)` for any operation whose path came from outside the already-open set. Do not replace it with `Contains()` plus a later path-based open.
+Use `FileHandle::OpenContained(root, path)` for any operation whose path came from outside the already-open set. Do not replace it with `Contains()` plus a later path-based open. UNC spellings are rejected lexically before `CreateFileW`, so a network path never causes I/O.
+
+## The one path-based exception: directory enumeration
+
+`scanner.cpp` walks directories by path (`directory_iterator`) rather than by handle. Handle-based enumeration is a rewrite the threat model does not justify. A same-user process that swaps a directory for a junction in that window can get names listed from outside the root, but every listed file still goes through `OpenContained` and fails there, so outside content is never read — it only shows as unreadable. Keep the per-file `root.Contains` call in the walk as defense in depth. Do not extend this exception to file opens.
 
 ## Attack-surface checklist — think through each for any path-handling change
 

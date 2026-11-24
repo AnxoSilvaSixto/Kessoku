@@ -605,7 +605,7 @@ Any implementation that accesses files must make the following invariant obvious
  
 > A runtime path must resolve inside the user-approved library root before the operation is allowed.
 
-Bind the check to the operation: open the file once with `CreateFileW`, resolve its final path from that same handle with `GetFinalPathNameByHandleW`, compare the resolved path against the canonical root, and keep using that handle for parsing, metadata, and playback. A separate path-only check followed by a fresh open leaves a check-then-open window and is not sufficient.
+Bind the check to the operation: open the file once with `CreateFileW`, resolve its final path from that same handle with `GetFinalPathNameByHandleW`, compare the resolved path against the canonical root, and keep using that handle for parsing, metadata, and playback. A separate path-only check followed by a fresh open leaves a check-then-open window and is not sufficient. Opening necessarily precedes the check — the handle's final path is what gets validated — so the guarantee is that nothing is read, parsed, or played before the handle is validated, not that nothing is opened; UNC spellings are rejected lexically first so no network I/O happens. Directory enumeration is the one path-based exception: it lists names by path, but every listed file still goes through `OpenContained` before it is read.
 
 Pay particular attention to:
  
