@@ -273,7 +273,13 @@ core::Result<TrackMetadata> ReadTrackMetadataUnchecked(
             : core::FileHandle::Open(filePath.wstring());
     if (opened.IsErr()) {
         const core::Error& error = opened.GetError();
-        if (error.code == core::ErrorCode::InvalidPath) {
+        // Same rule as the player: containment and the open failures
+        // FileHandle::Open already classifies keep their code, so one cause
+        // does not have two taxonomies. Anything else collapses to the
+        // library's single "unreadable" result.
+        if (error.code == core::ErrorCode::InvalidPath ||
+            error.code == core::ErrorCode::NotFound ||
+            error.code == core::ErrorCode::AccessDenied) {
             return core::Result<TrackMetadata>::Err(error.code,
                                                     error.message);
         }

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -258,25 +259,28 @@ void CleanupTempFlac(std::wstring_view path) {
 // GetDevicePeriod -> Initialize -> GetBufferSize, with the
 // BUFFER_SIZE_NOT_ALIGNED retry). Returns false when there is no usable
 // device/format (caller must SKIP, not FAIL). Releases everything it
-// acquires; balances CoInitializeEx. Never assumes a buffer size.
-bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
-                                uint16_t channelCount, UINT32& outFrames) {
+// acquires and balances CoInitializeEx. Never assumes a buffer size.
+bool QueryExclusiveBufferFramesOnThread(uint32_t sampleRate,
+                                        uint16_t bitsPerSample,
+                                        uint16_t channelCount,
+                                        UINT32& outFrames) {
     outFrames = 0;
 
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (hr == RPC_E_CHANGED_MODE) {
-        hr = S_OK;
-    }
-    if (FAILED(hr)) {
+    const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initHr)) {
         return false;
     }
-    const bool didInit = (hr == S_OK);
+    // S_FALSE means COM was already initialized on this thread with the same
+    // model, but that call still has to be balanced, so ownership is
+    // SUCCEEDED(), not S_OK.
+    const bool ownsInit = SUCCEEDED(initHr);
+    HRESULT hr = S_OK;
 
     IMMDeviceEnumerator* pEnumerator = nullptr;
     IMMDevice* pDevice = nullptr;
     IAudioClient* pAudioClient = nullptr;
 
-    auto cleanup = [&](bool uninit) {
+    auto cleanup = [&] {
         if (pAudioClient != nullptr) {
             pAudioClient->Release();
             pAudioClient = nullptr;
@@ -289,7 +293,7 @@ bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
             pEnumerator->Release();
             pEnumerator = nullptr;
         }
-        if (uninit && didInit) {
+        if (ownsInit) {
             CoUninitialize();
         }
     };
@@ -299,13 +303,13 @@ bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
         __uuidof(IMMDeviceEnumerator),
         reinterpret_cast<void**>(&pEnumerator));
     if (FAILED(hr) || pEnumerator == nullptr) {
-        cleanup(true);
+        cleanup();
         return false;
     }
 
     hr = pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDevice);
     if (FAILED(hr) || pDevice == nullptr) {
-        cleanup(true);
+        cleanup();
         return false;
     }
 
@@ -313,7 +317,7 @@ bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
         __uuidof(IAudioClient), CLSCTX_ALL, nullptr,
         reinterpret_cast<void**>(&pAudioClient));
     if (FAILED(hr) || pAudioClient == nullptr) {
-        cleanup(true);
+        cleanup();
         return false;
     }
 
@@ -341,14 +345,14 @@ bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
         pClosest = nullptr;
     }
     if (hr != S_OK) {
-        cleanup(true);
+        cleanup();
         return false;
     }
 
     REFERENCE_TIME hnsMinPeriod = 0;
     hr = pAudioClient->GetDevicePeriod(&hnsMinPeriod, nullptr);
     if (FAILED(hr)) {
-        cleanup(true);
+        cleanup();
         return false;
     }
 
@@ -359,111 +363,53 @@ bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
         reinterpret_cast<WAVEFORMATEX*>(&wfx), nullptr);
 
     if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
-        UINT32 nFrames = 0;
-        hr = pAudioClient->GetBufferSize(&nFrames);
-        if (SUCCEEDED(hr)) {
-            hnsBufferDuration = static_cast<REFERENCE_TIME>(std::llround(
-                10000.0 * 1000.0 / static_cast<double>(sampleRate) *
-                static_cast<double>(nFrames)));
-        }
-        cleanup(true);
-
-        hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        if (hr == RPC_E_CHANGED_MODE) {
-            hr = S_OK;
-        }
-        if (FAILED(hr)) {
+        // The device reports the aligned size through GetBufferSize. Retry
+        // Initialize on the same client, as Microsoft's exclusive-mode
+        // sample does: no COM re-init and no re-Activate are needed.
+        UINT32 alignedFrames = 0;
+        hr = pAudioClient->GetBufferSize(&alignedFrames);
+        if (FAILED(hr) || alignedFrames == 0) {
+            cleanup();
             return false;
         }
-        const bool didInit2 = (hr == S_OK);
-
-        hr = CoCreateInstance(
-            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-            __uuidof(IMMDeviceEnumerator),
-            reinterpret_cast<void**>(&pEnumerator));
-        if (FAILED(hr) || pEnumerator == nullptr) {
-            if (didInit2) {
-                CoUninitialize();
-            }
-            pEnumerator = nullptr;
-            return false;
-        }
-        hr = pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia,
-                                                 &pDevice);
-        if (FAILED(hr) || pDevice == nullptr) {
-            if (pEnumerator != nullptr) {
-                pEnumerator->Release();
-                pEnumerator = nullptr;
-            }
-            if (didInit2) {
-                CoUninitialize();
-            }
-            pDevice = nullptr;
-            return false;
-        }
-        hr = pDevice->Activate(
-            __uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(&pAudioClient));
-        if (FAILED(hr) || pAudioClient == nullptr) {
-            if (pDevice != nullptr) {
-                pDevice->Release();
-                pDevice = nullptr;
-            }
-            if (pEnumerator != nullptr) {
-                pEnumerator->Release();
-                pEnumerator = nullptr;
-            }
-            if (didInit2) {
-                CoUninitialize();
-            }
-            pAudioClient = nullptr;
-            return false;
-        }
+        hnsBufferDuration = static_cast<REFERENCE_TIME>(std::llround(
+            10000.0 * 1000.0 / static_cast<double>(sampleRate) *
+            static_cast<double>(alignedFrames)));
         hr = pAudioClient->Initialize(
             AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             hnsBufferDuration, hnsBufferDuration,
             reinterpret_cast<WAVEFORMATEX*>(&wfx), nullptr);
-        if (FAILED(hr)) {
-            cleanup(false);
-            if (didInit2) {
-                CoUninitialize();
-            }
-            if (didInit) {
-                CoUninitialize();
-            }
-            return false;
-        }
-        // Fall through to GetBufferSize with both inits outstanding;
-        // both are balanced below.
-        UINT32 bufferFrames = 0;
-        hr = pAudioClient->GetBufferSize(&bufferFrames);
-        cleanup(false);
-        if (didInit2) {
-            CoUninitialize();
-        }
-        if (didInit) {
-            CoUninitialize();
-        }
-        if (FAILED(hr) || bufferFrames == 0) {
-            return false;
-        }
-        outFrames = bufferFrames;
-        return true;
     }
 
     if (FAILED(hr)) {
-        cleanup(true);
+        cleanup();
         return false;
     }
 
     UINT32 bufferFrames = 0;
     hr = pAudioClient->GetBufferSize(&bufferFrames);
-    cleanup(true);
+    cleanup();
     if (FAILED(hr) || bufferFrames == 0) {
         return false;
     }
     outFrames = bufferFrames;
     return true;
+}
+
+// Run the probe on a throwaway thread with its own apartment. On the
+// caller's thread the init/uninit bookkeeping depended on the test runner's
+// apartment: RPC_E_CHANGED_MODE was rewritten to S_OK, so an init this
+// function did not own could be released by CoUninitialize.
+bool QueryExclusiveBufferFrames(uint32_t sampleRate, uint16_t bitsPerSample,
+                                uint16_t channelCount, UINT32& outFrames) {
+    outFrames = 0;
+    bool ok = false;
+    std::thread probe([&] {
+        ok = QueryExclusiveBufferFramesOnThread(sampleRate, bitsPerSample,
+                                                channelCount, outFrames);
+    });
+    probe.join();
+    return ok;
 }
 
 // Test 2c: RIFF puts no size cap on non-fmt chunks. Encoders routinely emit
@@ -1299,15 +1245,16 @@ void RunInvalidInputTests() {
             CHECK(result.IsErr() && result.GetError().code == code, desc);
         };
 
-    // Missing, empty, and non-file paths fail while parsing, never during
-    // device negotiation.
-    expectCreateError(L"", kessoku::core::ErrorCode::AudioInitFailed,
+    // Missing, empty, and non-file paths fail while opening, never during
+    // device negotiation, and report the open failure the handle layer
+    // classified rather than a format-parse error.
+    expectCreateError(L"", kessoku::core::ErrorCode::NotFound,
                       "empty WAV path is rejected");
     expectCreateError(dir + L"\\missing.wav",
-                      kessoku::core::ErrorCode::AudioInitFailed,
+                      kessoku::core::ErrorCode::NotFound,
                       "missing WAV path is rejected");
     expectCreateError(dir + L"\\missing.flac",
-                      kessoku::core::ErrorCode::AudioInitFailed,
+                      kessoku::core::ErrorCode::NotFound,
                       "missing FLAC path is rejected");
 
     const std::wstring directoryPath = dir + L"\\as_file.wav";
@@ -1315,7 +1262,7 @@ void RunInvalidInputTests() {
     if (CreateDirectoryW(directoryCreated.c_str(), nullptr) ||
         GetLastError() == ERROR_ALREADY_EXISTS) {
         expectCreateError(directoryPath,
-                          kessoku::core::ErrorCode::AudioInitFailed,
+                          kessoku::core::ErrorCode::AccessDenied,
                           "directory at a .wav path is rejected");
         RemoveDirectoryW(directoryCreated.c_str());
     }
@@ -1954,10 +1901,8 @@ int main() {
 
         if (result.IsErr()) {
             CHECK(result.GetError().code ==
-                      kessoku::core::ErrorCode::AudioInitFailed ||
-                  result.GetError().code ==
-                      kessoku::core::ErrorCode::DeviceNotFound,
-                  "Error code is AudioInitFailed or DeviceNotFound");
+                      kessoku::core::ErrorCode::NotFound,
+                  "Nonexistent path reports NotFound");
         }
     }
 

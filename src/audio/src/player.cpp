@@ -213,16 +213,18 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
                         : core::FileHandle::Open(wavPath);
     if (opened.IsErr()) {
         const core::Error& error = opened.GetError();
-        if (error.code == core::ErrorCode::InvalidPath) {
+        // Containment failures, and the two open failures FileHandle::Open
+        // already classifies, keep their code and message: a missing or
+        // locked file is not a format problem. Everything else keeps the
+        // pre-handle AudioInitFailed behavior rather than inventing a new
+        // taxonomy for callers to learn.
+        if (error.code == core::ErrorCode::InvalidPath ||
+            error.code == core::ErrorCode::NotFound ||
+            error.code == core::ErrorCode::AccessDenied) {
             return core::Result<Player>::Err(error.code, error.message);
         }
-        // Preserve the pre-handle public behavior for unreadable input:
-        // format/parse failures are AudioInitFailed, not a new error
-        // taxonomy for callers to learn.
-        return core::Result<Player>::Err(
-            core::ErrorCode::AudioInitFailed,
-            std::string(formatKind) + " format parse failed: " +
-                error.message);
+        return core::Result<Player>::Err(core::ErrorCode::AudioInitFailed,
+                                         error.message);
     }
     core::FileHandle source = std::move(opened.Value());
 
