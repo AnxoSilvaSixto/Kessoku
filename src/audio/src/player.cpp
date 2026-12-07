@@ -190,7 +190,7 @@ void Player::AssertCallingThread() const noexcept {
            "Create()");
 }
 
-core::Result<Player> Player::Create(std::wstring_view wavPath) {
+core::Result<Player> Player::CreateUnchecked(std::wstring_view wavPath) {
     return CreateImpl(wavPath, nullptr);
 }
 

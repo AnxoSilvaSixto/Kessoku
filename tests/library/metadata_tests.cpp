@@ -385,7 +385,7 @@ int main() {
                                       L"Test Album", 7);
         CHECK(stamped, "FLAC tags stamped successfully");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(result.IsOk(), "ReadTrackMetadata succeeded for FLAC");
 
@@ -413,7 +413,7 @@ int main() {
                                        L"Wav Album", 3);
         CHECK(stamped, "WAV ID3v2 tags stamped successfully");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(result.IsOk(), "ReadTrackMetadata succeeded for WAV");
 
@@ -449,7 +449,7 @@ int main() {
                                        L"INFO Album", 99);
         CHECK(infoOk, "WAV RIFF INFO tag stamped");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(result.IsOk(), "ReadTrackMetadata succeeded for dual-tag WAV");
 
@@ -472,7 +472,7 @@ int main() {
         std::wstring flacPath = CreateMinimalFlac(root, L"untagged.flac");
         Check(!flacPath.empty(), "minimal untagged FLAC created");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(result.IsOk(), "untagged FLAC -> success (not error)");
 
@@ -495,7 +495,7 @@ int main() {
         std::wstring wavPath = CreateMinimalWav(root, L"untagged.wav");
         Check(!wavPath.empty(), "minimal untagged WAV created");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(result.IsOk(), "untagged WAV -> success (not error)");
 
@@ -524,7 +524,7 @@ int main() {
                                        L"INFO Album", 99);
         CHECK(infoOk, "WAV RIFF INFO tag stamped (no ID3v2)");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(result.IsOk(), "INFO-only WAV -> success (not error)");
 
@@ -558,7 +558,7 @@ int main() {
         }
         ofs.close();
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(corruptedPath));
         CHECK(result.IsErr(), "corrupted .flac -> error path");
 
@@ -586,7 +586,7 @@ int main() {
         }
         ofs.close();
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(corruptedPath));
         CHECK(result.IsErr(), "corrupted .wav -> error path");
 
@@ -610,7 +610,7 @@ int main() {
 
         auto beforeBytes = ReadFileBytes(flacPath);
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(result.IsOk(), "read-only FLAC read succeeded");
 
@@ -632,7 +632,7 @@ int main() {
 
         auto beforeBytes = ReadFileBytes(wavPath);
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(result.IsOk(), "read-only WAV read succeeded");
 
@@ -655,7 +655,7 @@ int main() {
                                       L"", 42);
         CHECK(stamped, "partial FLAC tags stamped");
 
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(result.IsOk(), "partial FLAC read succeeded");
 
@@ -684,7 +684,7 @@ int main() {
         Check(StampFlacTextTags(flacPath, title, artist, album),
               "Unicode FLAC tags stamped");
 
-        auto flacResult = kessoku::library::ReadTrackMetadata(
+        auto flacResult = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(flacResult.IsOk(), "Unicode FLAC metadata read succeeds");
         if (flacResult.IsOk()) {
@@ -699,7 +699,7 @@ int main() {
         Check(StampWavTextTags(wavPath, title, artist, album),
               "Unicode WAV tags stamped");
 
-        auto wavResult = kessoku::library::ReadTrackMetadata(
+        auto wavResult = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(wavResult.IsOk(), "Unicode WAV metadata read succeeds");
         if (wavResult.IsOk()) {
@@ -721,7 +721,7 @@ int main() {
         Check(!flacPath.empty(), "minimal FLAC created for uppercase test");
         Check(StampFlacTags(flacPath, L"Upper FLAC", L"A", L"B", 11),
               "uppercase FLAC tags stamped");
-        auto flacResult = kessoku::library::ReadTrackMetadata(
+        auto flacResult = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(flacResult.IsOk(), "uppercase .FLAC metadata read succeeds");
         if (flacResult.IsOk()) {
@@ -735,7 +735,7 @@ int main() {
         Check(!wavPath.empty(), "minimal WAV created for uppercase test");
         Check(StampWavDirect(wavPath, L"Upper WAV", L"A", L"B", 12),
               "uppercase WAV tags stamped");
-        auto wavResult = kessoku::library::ReadTrackMetadata(
+        auto wavResult = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(wavPath));
         CHECK(wavResult.IsOk(), "uppercase .WAV metadata read succeeds");
         if (wavResult.IsOk()) {
@@ -797,8 +797,9 @@ int main() {
             if (!flacPath.empty()) {
                 Check(StampFlacTrackText(flacPath, testCase.text),
                       "FLAC track-number text stamped");
-                const auto result = kessoku::library::ReadTrackMetadata(
-                    std::filesystem::path(flacPath));
+                const auto result =
+                    kessoku::library::ReadTrackMetadataUnchecked(
+                        std::filesystem::path(flacPath));
                 if (result.IsOk()) {
                     const std::wstring desc =
                         std::wstring(L"FLAC track '") + testCase.text +
@@ -818,8 +819,9 @@ int main() {
             if (!wavPath.empty()) {
                 Check(StampWavTrackText(wavPath, testCase.text),
                       "WAV track-number text stamped");
-                const auto result = kessoku::library::ReadTrackMetadata(
-                    std::filesystem::path(wavPath));
+                const auto result =
+                    kessoku::library::ReadTrackMetadataUnchecked(
+                        std::filesystem::path(wavPath));
                 if (result.IsOk()) {
                     const std::wstring desc =
                         std::wstring(L"WAV track '") + testCase.text +
@@ -851,7 +853,7 @@ int main() {
 
         Check(SetFileAttributesW(flacPath.c_str(), FILE_ATTRIBUTE_READONLY) != 0,
               "read-only attribute set");
-        auto result = kessoku::library::ReadTrackMetadata(
+        auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(flacPath));
         CHECK(result.IsOk(), "read-only FLAC metadata read succeeds");
         if (result.IsOk()) {

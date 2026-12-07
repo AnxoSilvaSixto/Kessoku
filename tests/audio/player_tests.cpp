@@ -471,7 +471,7 @@ void RunBigLeadingChunkTest() {
     CloseHandle(hFile);
 
     kessoku::audio::WavFormat fmt{};
-    std::string err = kessoku::audio::ParseWavFormat(name, fmt);
+    std::string err = kessoku::audio::ParseWavFormatUnchecked(name, fmt);
     CHECK(err.empty(), "WAV with a >1MB leading chunk parses");
     CHECK(fmt.sampleRate == 44100 && fmt.channelCount == 2 &&
               fmt.bitsPerSample == 16,
@@ -547,7 +547,7 @@ void RunLargeDataChunkTest() {
     CHECK(!wavPath.empty(), "Create >100MB-data-chunk WAV fixture");
 
     if (!wavPath.empty()) {
-        auto result = kessoku::audio::Player::Create(wavPath);
+        auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
         if (result.IsErr() &&
             IsEnvironmentSkipCode(result.GetError().code)) {
             ReportSkip("SKIP: large-data-chunk test "
@@ -623,7 +623,7 @@ void RunBlockAlignMismatchTest() {
     CHECK(!wavPath.empty(), "Create mismatched-blockAlign WAV fixture");
 
     if (!wavPath.empty()) {
-        auto result = kessoku::audio::Player::Create(wavPath);
+        auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
         CHECK(result.IsErr(),
               "Player::Create rejects a mismatched WAV blockAlign");
         if (result.IsErr()) {
@@ -661,7 +661,7 @@ void RunComApartmentOwnershipTest() {
         return;
     }
 
-    auto result = kessoku::audio::Player::Create(wavPath);
+    auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
     if (result.IsErr()) {
         if (IsEnvironmentSkipCode(result.GetError().code)) {
             ReportSkip("SKIP: COM ownership test "
@@ -772,7 +772,7 @@ void RunPrematureFlacEndTest() {
     CHECK(patched, "Patch FLAC STREAMINFO total samples");
 
     if (patched) {
-        auto result = kessoku::audio::Player::Create(flacPath);
+        auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
         if (result.IsErr() &&
             IsEnvironmentSkipCode(result.GetError().code)) {
             ReportSkip("SKIP: premature FLAC end test "
@@ -867,7 +867,7 @@ void RunWavTruncatedAfterCreateTest() {
         return;
     }
 
-    auto result = kessoku::audio::Player::Create(wavPath);
+    auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
         ReportSkip("SKIP: post-create truncation test "
                "(no compatible exclusive-mode audio device)\n");
@@ -921,7 +921,7 @@ void RunFlacSeekToEndTest() {
         return;
     }
 
-    auto result = kessoku::audio::Player::Create(flacPath);
+    auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
         ReportSkip("SKIP: FLAC seek-to-end test "
                "(no compatible exclusive-mode audio device)\n");
@@ -973,7 +973,7 @@ void RunPauseAtEndOfStreamTest() {
 
     bool skip = false;
     for (int attempt = 0; attempt < 8 && !skip; ++attempt) {
-        auto result = kessoku::audio::Player::Create(wavPath);
+        auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
         if (result.IsErr()) {
             if (IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: pause-at-EOS test "
@@ -1087,7 +1087,7 @@ void RunFlacSeekFailureTest() {
     CHECK(TruncateFileToHalf(flacPath),
           "Truncate FLAC after its STREAMINFO block");
 
-    auto result = kessoku::audio::Player::Create(flacPath);
+    auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
         ReportSkip("SKIP: FLAC seek-failure test "
                "(no compatible exclusive-mode audio device)\n");
@@ -1153,17 +1153,17 @@ void RunFlacReaderOpenSeekFailureTest() {
           "Truncate FLAC for reader-open seek test");
 
     kessoku::audio::FlacFormat fmt{};
-    CHECK(kessoku::audio::ParseFlacFormat(flacPath, fmt).empty(),
+    CHECK(kessoku::audio::ParseFlacFormatUnchecked(flacPath, fmt).empty(),
           "STREAMINFO still parses after truncation");
 
     kessoku::audio::FlacReader reader;
-    CHECK(reader.Open(flacPath, fmt, 0).empty(),
+    CHECK(reader.OpenUnchecked(flacPath, fmt, 0).empty(),
           "FlacReader::Open at stream start succeeds");
     CHECK(reader.IsOpen(), "FlacReader is open after a start-position open");
     reader.Close();
 
     kessoku::audio::FlacReader failingReader;
-    const std::string err = failingReader.Open(flacPath, fmt, 400000);
+    const std::string err = failingReader.OpenUnchecked(flacPath, fmt, 400000);
     CHECK(!err.empty(),
           "FlacReader::Open reports an unreachable start sample");
     CHECK(!failingReader.IsOpen(),
@@ -1185,7 +1185,7 @@ void RunFlacSeekRestoreFailureTest() {
         return;
     }
 
-    auto result = kessoku::audio::Player::Create(flacPath);
+    auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
     if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
         ReportSkip("SKIP: FLAC seek-restore test "
                "(no compatible exclusive-mode audio device)\n");
@@ -1241,7 +1241,7 @@ void RunInvalidInputTests() {
     const auto expectCreateError =
         [](std::wstring_view path, kessoku::core::ErrorCode code,
            const char* desc) {
-            auto result = kessoku::audio::Player::Create(path);
+            auto result = kessoku::audio::Player::CreateUnchecked(path);
             CHECK(result.IsErr() && result.GetError().code == code, desc);
         };
 
@@ -1520,7 +1520,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV file");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: WAV lifecycle test "
@@ -1595,7 +1595,8 @@ int main() {
                     CloseHandle(hFile);
 
                     kessoku::audio::WavFormat fmt;
-                    std::string err = kessoku::audio::ParseWavFormat(name, fmt);
+                    std::string err =
+                        kessoku::audio::ParseWavFormatUnchecked(name, fmt);
                     CHECK(!err.empty(), "Non-PCM WAV format rejected");
 
                     DeleteFileW(name.data());
@@ -1654,7 +1655,7 @@ int main() {
 
                     kessoku::audio::WavFormat fmt{};
                     std::string err =
-                        kessoku::audio::ParseWavFormat(name, fmt);
+                        kessoku::audio::ParseWavFormatUnchecked(name, fmt);
                     CHECK(err.empty(),
                           "WAV with odd-sized leading chunk parses");
                     CHECK(fmt.sampleRate == 44100 && fmt.channelCount == 2 &&
@@ -1678,7 +1679,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for state test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: WAV state test "
@@ -1735,7 +1736,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for position test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: WAV position test "
@@ -1771,7 +1772,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for seek test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: WAV seek test "
@@ -1831,7 +1832,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for device loss test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: device-loss test "
@@ -1860,7 +1861,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for idempotent stop test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: idempotent-stop test "
@@ -1895,7 +1896,7 @@ int main() {
 
     // --- Test 8: Invalid WAV path returns Err ---
     {
-        auto result = kessoku::audio::Player::Create(
+        auto result = kessoku::audio::Player::CreateUnchecked(
             L"C:\\this\\path\\does\\not\\exist\\file.wav");
         CHECK(result.IsErr(), "Player::Create fails for nonexistent file");
 
@@ -1915,7 +1916,7 @@ int main() {
         if (!flacPath.empty()) {
             kessoku::audio::FlacFormat fmt;
             std::string err =
-                kessoku::audio::ParseFlacFormat(flacPath, fmt);
+                kessoku::audio::ParseFlacFormatUnchecked(flacPath, fmt);
             CHECK(err.empty(), "ParseFlacFormat succeeds for valid FLAC");
             CHECK(fmt.sampleRate == 44100,
                   "FLAC sample rate matches STREAMINFO");
@@ -2023,7 +2024,7 @@ int main() {
                     CloseHandle(hFile);
 
                     auto result =
-                        kessoku::audio::Player::Create(garbage);
+                        kessoku::audio::Player::CreateUnchecked(garbage);
                     CHECK(result.IsErr(),
                           "Player::Create fails for garbage FLAC");
 
@@ -2060,7 +2061,7 @@ int main() {
                     if (hDst != INVALID_HANDLE_VALUE) CloseHandle(hDst);
 
                     auto result =
-                        kessoku::audio::Player::Create(truncated);
+                        kessoku::audio::Player::CreateUnchecked(truncated);
                     CHECK(result.IsErr(),
                           "Player::Create fails for truncated FLAC");
 
@@ -2080,7 +2081,7 @@ int main() {
         CHECK(!flacPath.empty(), "Create 12-bit temp FLAC file");
 
         if (!flacPath.empty()) {
-            auto result = kessoku::audio::Player::Create(flacPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
             CHECK(result.IsErr(),
                   "Player::Create fails for 12-bit FLAC");
             if (result.IsErr()) {
@@ -2100,7 +2101,7 @@ int main() {
         CHECK(!flacPath.empty(), "Create temp FLAC for lifecycle test");
 
         if (!flacPath.empty()) {
-            auto result = kessoku::audio::Player::Create(flacPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: FLAC lifecycle test "
@@ -2136,7 +2137,7 @@ int main() {
         CHECK(!flacPath.empty(), "Create temp FLAC for state test");
 
         if (!flacPath.empty()) {
-            auto result = kessoku::audio::Player::Create(flacPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: FLAC state test "
@@ -2191,7 +2192,7 @@ int main() {
         CHECK(!flacPath.empty(), "Create temp FLAC for seek test");
 
         if (!flacPath.empty()) {
-            auto result = kessoku::audio::Player::Create(flacPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: FLAC seek test "
@@ -2241,7 +2242,8 @@ int main() {
 
         if (!flacPath.empty()) {
             kessoku::audio::FlacFormat fmt;
-            CHECK(kessoku::audio::ParseFlacFormat(flacPath, fmt).empty(),
+            CHECK(kessoku::audio::ParseFlacFormatUnchecked(flacPath, fmt)
+                      .empty(),
                   "Probe ramp FLAC file");
 
             auto expectedBytes = [&](uint32_t first, uint32_t count) {
@@ -2259,7 +2261,7 @@ int main() {
             };
 
             kessoku::audio::FlacReader reader;
-            CHECK(reader.Open(flacPath, fmt, 0).empty(),
+            CHECK(reader.OpenUnchecked(flacPath, fmt, 0).empty(),
                   "FlacReader::Open succeeds");
             CHECK(reader.IsOpen(), "FlacReader is open");
 
@@ -2314,7 +2316,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for replay test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: replay test "
@@ -2363,7 +2365,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for paused-replay test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: paused-replay test "
@@ -2410,7 +2412,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for long-pause test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: long-pause test "
@@ -2507,7 +2509,7 @@ int main() {
                 CloseHandle(hCorrupt);
             }
 
-            auto result = kessoku::audio::Player::Create(flacPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: decode-error test "
@@ -2618,7 +2620,7 @@ int main() {
         if (!wavPath.empty()) {
             // Deterministic rejection before any WASAPI setup: no device
             // needed, so no environment SKIP applies here.
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             CHECK(result.IsErr(),
                   "Player::Create fails for truncated WAV");
             if (result.IsErr()) {
@@ -2678,7 +2680,8 @@ int main() {
                       "Create misaligned WAV fixture");
 
                 if (!wavPath.empty()) {
-                    auto result = kessoku::audio::Player::Create(wavPath);
+                    auto result =
+                        kessoku::audio::Player::CreateUnchecked(wavPath);
                     if (result.IsErr() &&
                         IsEnvironmentSkipCode(result.GetError().code)) {
                         ReportSkip("SKIP: misaligned-WAV test "
@@ -2724,7 +2727,8 @@ int main() {
                       "Create misaligned FLAC fixture");
 
                 if (!flacPath.empty()) {
-                    auto result = kessoku::audio::Player::Create(flacPath);
+                    auto result =
+                        kessoku::audio::Player::CreateUnchecked(flacPath);
                     if (result.IsErr() &&
                         IsEnvironmentSkipCode(result.GetError().code)) {
                         ReportSkip("SKIP: misaligned-FLAC test "
@@ -2770,7 +2774,7 @@ int main() {
         CHECK(!wavPath.empty(), "Create temp WAV for paused-seek test");
 
         if (!wavPath.empty()) {
-            auto result = kessoku::audio::Player::Create(wavPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: WAV paused-seek test "
@@ -2834,7 +2838,7 @@ int main() {
         CHECK(!flacPath.empty(), "Create temp FLAC for paused-seek test");
 
         if (!flacPath.empty()) {
-            auto result = kessoku::audio::Player::Create(flacPath);
+            auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
             if (result.IsErr() &&
                 IsEnvironmentSkipCode(result.GetError().code)) {
                 ReportSkip("SKIP: FLAC paused-seek test "

@@ -86,7 +86,10 @@ public:
     // Parses the file format, enumerates the default render device,
     // and negotiates exclusive-mode format support.
     // Does NOT start playback.
-    static core::Result<Player> Create(std::wstring_view wavPath);
+    // Unchecked: the caller must have established that the path is inside
+    // the library root. Production code uses the LibraryRoot overload below;
+    // this one exists for tests and benchmarks that own a known temp file.
+    static core::Result<Player> CreateUnchecked(std::wstring_view wavPath);
 
     // Same as above, but require the file to resolve inside `root`. The file
     // is opened once and the containment decision is bound to that handle:

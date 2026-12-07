@@ -230,7 +230,8 @@ std::string ParseWavFormat(void* handle, WavFormat& out) {
     return {};
 }
 
-std::string ParseWavFormat(const std::wstring& path, WavFormat& out) {
+std::string ParseWavFormatUnchecked(const std::wstring& path,
+                                    WavFormat& out) {
     HANDLE file = OpenWavPath(path);
     if (file == INVALID_HANDLE_VALUE) {
         return "Could not open WAV file: " + core::WideToUtf8(path);
@@ -284,8 +285,8 @@ WavValidation ParseWavFile(void* handle, WavFileInfo& out,
     return WavValidation::Ok;
 }
 
-WavValidation ParseWavFile(const std::wstring& path, WavFileInfo& out,
-                           std::string& error) {
+WavValidation ParseWavFileUnchecked(const std::wstring& path, WavFileInfo& out,
+                                    std::string& error) {
     HANDLE file = OpenWavPath(path);
     if (file == INVALID_HANDLE_VALUE) {
         error = "Could not open WAV file: " + core::WideToUtf8(path);

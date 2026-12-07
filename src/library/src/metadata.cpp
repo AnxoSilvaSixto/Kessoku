@@ -260,7 +260,7 @@ namespace kessoku::library {
 
 namespace {
 
-core::Result<TrackMetadata> ReadTrackMetadataUnchecked(
+core::Result<TrackMetadata> ReadTrackMetadataCore(
     const std::filesystem::path& filePath,
     const core::LibraryRoot* root) {
     // One open, one containment decision, and every later read from that
@@ -392,7 +392,7 @@ core::Result<TrackMetadata> ReadTrackMetadataImpl(
     const std::filesystem::path& filePath,
     const core::LibraryRoot* root) {
     try {
-        return ReadTrackMetadataUnchecked(filePath, root);
+        return ReadTrackMetadataCore(filePath, root);
     } catch (const std::exception&) {
         return core::Result<TrackMetadata>::Err(
             core::ErrorCode::UnknownError, UnreadableMessage(filePath));
@@ -404,7 +404,7 @@ core::Result<TrackMetadata> ReadTrackMetadataImpl(
 
 } // namespace
 
-core::Result<TrackMetadata> ReadTrackMetadata(
+core::Result<TrackMetadata> ReadTrackMetadataUnchecked(
     const std::filesystem::path& filePath) {
     // Path-only overload for callers that already established containment
     // (tests and benchmarks reading a known temp file). The application uses

@@ -197,7 +197,8 @@ std::string ParseFlacFormat(void* handle, FlacFormat& out) {
     return ParseFlacStreamInfo(static_cast<HANDLE>(handle), out);
 }
 
-std::string ParseFlacFormat(const std::wstring& path, FlacFormat& out) {
+std::string ParseFlacFormatUnchecked(const std::wstring& path,
+                                     FlacFormat& out) {
     if (path.empty()) {
         return "Empty path";
     }
@@ -387,8 +388,9 @@ std::string FlacReader::Open(void* handle, const FlacFormat& fmt,
     return {};
 }
 
-std::string FlacReader::Open(const std::wstring& path, const FlacFormat& fmt,
-                             uint64_t startSample) {
+std::string FlacReader::OpenUnchecked(const std::wstring& path,
+                                      const FlacFormat& fmt,
+                                      uint64_t startSample) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                               nullptr);

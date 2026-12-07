@@ -17,8 +17,10 @@ struct TrackMetadata {
 };
 
 // Read tags from a file whose containment the caller has already checked.
-// The application should prefer the LibraryRoot overload below.
-core::Result<TrackMetadata> ReadTrackMetadata(const std::filesystem::path& filePath);
+// The application must use the LibraryRoot overload below; this unchecked
+// path overload exists for tests and benchmarks that own a known temp file.
+core::Result<TrackMetadata> ReadTrackMetadataUnchecked(
+    const std::filesystem::path& filePath);
 
 // Read tags after verifying that the file resolves inside `root`. The file
 // is opened once; the containment decision and every TagLib read are bound to

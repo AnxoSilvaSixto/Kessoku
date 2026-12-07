@@ -683,8 +683,8 @@ void RunMetadataBenchmark() {
     Check(WriteFlacFile(flacPath, 441000),
           "create FLAC metadata benchmark file");
 
-    const auto wav = kessoku::library::ReadTrackMetadata(wavPath);
-    const auto flac = kessoku::library::ReadTrackMetadata(flacPath);
+    const auto wav = kessoku::library::ReadTrackMetadataUnchecked(wavPath);
+    const auto flac = kessoku::library::ReadTrackMetadataUnchecked(flacPath);
     Check(wav.IsOk(), "WAV metadata benchmark fixture is readable");
     Check(flac.IsOk(), "FLAC metadata benchmark fixture is readable");
     if (!wav.IsOk() || !flac.IsOk()) {
@@ -694,7 +694,8 @@ void RunMetadataBenchmark() {
     size_t successfulReads = 0;
     Report("100 WAV metadata reads", 3, [&] {
         for (int i = 0; i < kReads; ++i) {
-            const auto result = kessoku::library::ReadTrackMetadata(wavPath);
+            const auto result =
+                kessoku::library::ReadTrackMetadataUnchecked(wavPath);
             if (result.IsOk()) {
                 ++successfulReads;
             }
@@ -706,7 +707,8 @@ void RunMetadataBenchmark() {
     successfulReads = 0;
     Report("100 FLAC metadata reads", 3, [&] {
         for (int i = 0; i < kReads; ++i) {
-            const auto result = kessoku::library::ReadTrackMetadata(flacPath);
+            const auto result =
+                kessoku::library::ReadTrackMetadataUnchecked(flacPath);
             if (result.IsOk()) {
                 ++successfulReads;
             }
@@ -716,13 +718,13 @@ void RunMetadataBenchmark() {
           "timed FLAC metadata reads all succeed");
 
     kessoku::audio::FlacFormat format;
-    Check(kessoku::audio::ParseFlacFormat(flacPath, format).empty(),
+    Check(kessoku::audio::ParseFlacFormatUnchecked(flacPath, format).empty(),
           "parse FLAC benchmark fixture");
 
     size_t decodedFrames = 0;
     Report("open + decode 10 s FLAC", 3, [&] {
         kessoku::audio::FlacReader reader;
-        if (!reader.Open(flacPath, format, 0).empty()) {
+        if (!reader.OpenUnchecked(flacPath, format, 0).empty()) {
             return;
         }
 
@@ -774,7 +776,7 @@ void RunMalformedMetadataBenchmark() {
 
     size_t rejected = 0;
     for (const auto& path : paths) {
-        if (kessoku::library::ReadTrackMetadata(path).IsErr()) {
+        if (kessoku::library::ReadTrackMetadataUnchecked(path).IsErr()) {
             ++rejected;
         }
     }
@@ -785,7 +787,7 @@ void RunMalformedMetadataBenchmark() {
     Report("reject 200 malformed WAV files", 3, [&] {
         size_t count = 0;
         for (const auto& path : paths) {
-            if (kessoku::library::ReadTrackMetadata(path).IsErr()) {
+            if (kessoku::library::ReadTrackMetadataUnchecked(path).IsErr()) {
                 ++count;
             }
         }

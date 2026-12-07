@@ -24,9 +24,10 @@ struct FlacFormat {
 std::string ParseFlacFormat(void* handle, FlacFormat& out);
 
 // Path wrapper. Opens the path, then calls the handle overload. Used by
-// tests and by callers that already established containment.
+// tests and by callers that already established containment; prefer the
+// handle overload in production code.
 // Returns an error message on failure (empty string on success).
-std::string ParseFlacFormat(const std::wstring& path, FlacFormat& out);
+std::string ParseFlacFormatUnchecked(const std::wstring& path, FlacFormat& out);
 
 // Append one decoded FLAC frame to `out`, interleaved and packed into the
 // little-endian PCM wire format for the given bitsPerSample.
@@ -66,8 +67,10 @@ public:
     // Returns an error message on failure (empty string on success).
     std::string Open(void* handle, const FlacFormat& fmt,
                      uint64_t startSample);
-    std::string Open(const std::wstring& path, const FlacFormat& fmt,
-                     uint64_t startSample);
+    // Unchecked path overload for tests and callers that already established
+    // containment. Production playback opens through the handle overload.
+    std::string OpenUnchecked(const std::wstring& path, const FlacFormat& fmt,
+                              uint64_t startSample);
 
     void Close();
 

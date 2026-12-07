@@ -35,7 +35,10 @@ enum class WavValidation {
 // Returns std::string with error message on failure (empty on success).
 // Stops at the first valid fmt chunk; use ParseWavFile when the data chunk
 // and its range must also be validated.
-std::string ParseWavFormat(const std::wstring& path, WavFormat& out);
+// Path wrapper for tests and callers that already established containment.
+// Production code should pass an already-validated handle to the overload
+// below.
+std::string ParseWavFormatUnchecked(const std::wstring& path, WavFormat& out);
 
 // Handle overloads. The handle must be open for reading and seekable; it is
 // not closed. Use these when the caller has already opened and validated the
@@ -55,8 +58,10 @@ uint8_t PcmSilenceByte(uint16_t bitsPerSample);
 // validator shared by the library metadata reader (so unplayable files never
 // reach the list) and Player::Create (so the two cannot disagree).
 // On failure `error` explains the rejection; both failure kinds set it.
-WavValidation ParseWavFile(const std::wstring& path, WavFileInfo& out,
-                           std::string& error);
+// Unchecked path wrapper for tests and callers that already established
+// containment. Production code should pass an already-validated handle.
+WavValidation ParseWavFileUnchecked(const std::wstring& path, WavFileInfo& out,
+                                    std::string& error);
 
 // Handle overload; same validation, reading only from `handle`.
 WavValidation ParseWavFile(void* handle, WavFileInfo& out,

@@ -165,7 +165,7 @@ std::vector<uint8_t> MakeWavHeader() {
 
 std::string ParseWav(const std::wstring& path,
                      kessoku::audio::WavFormat& format) {
-    return kessoku::audio::ParseWavFormat(path, format);
+    return kessoku::audio::ParseWavFormatUnchecked(path, format);
 }
 
 void ExpectWavError(const std::wstring& path, const char* desc) {
@@ -176,7 +176,8 @@ void ExpectWavError(const std::wstring& path, const char* desc) {
 
 void ExpectFlacError(const std::wstring& path, const char* desc) {
     kessoku::audio::FlacFormat format{};
-    const std::string error = kessoku::audio::ParseFlacFormat(path, format);
+    const std::string error =
+        kessoku::audio::ParseFlacFormatUnchecked(path, format);
     Check(!error.empty(), desc);
 }
 
@@ -567,7 +568,7 @@ void TestFlacParsing(const std::wstring& dir) {
     Check(WriteFlac(validPath, 44100), "write valid FLAC fixture");
 
     kessoku::audio::FlacFormat format{};
-    Check(kessoku::audio::ParseFlacFormat(validPath, format).empty(),
+    Check(kessoku::audio::ParseFlacFormatUnchecked(validPath, format).empty(),
           "valid FLAC parses");
     Check(format.sampleRate == 44100, "valid FLAC sample rate");
     Check(format.channelCount == 1, "valid FLAC channel count");
@@ -580,7 +581,8 @@ void TestFlacParsing(const std::wstring& dir) {
         Check(WriteBytes(upperPath, bytes), "write uppercase FLAC fixture");
     }
     kessoku::audio::FlacFormat upperFormat{};
-    Check(kessoku::audio::ParseFlacFormat(upperPath, upperFormat).empty(),
+    Check(kessoku::audio::ParseFlacFormatUnchecked(upperPath, upperFormat)
+              .empty(),
           "FLAC parsing is extension-case insensitive");
     Check(upperFormat.totalSamples == 44100,
           "uppercase FLAC fixture has the right sample count");
@@ -608,7 +610,8 @@ void TestFlacParsing(const std::wstring& dir) {
           "patch FLAC STREAMINFO sample rate to 655350");
     {
         kessoku::audio::FlacFormat maxFormat{};
-        Check(kessoku::audio::ParseFlacFormat(maxRatePath, maxFormat).empty(),
+        Check(kessoku::audio::ParseFlacFormatUnchecked(maxRatePath, maxFormat)
+                  .empty(),
               "FLAC at the subset sample-rate maximum parses");
         Check(maxFormat.sampleRate == 655350,
               "patched subset maximum sample rate is preserved");
@@ -624,7 +627,8 @@ void TestFlacParsing(const std::wstring& dir) {
           "patch FLAC STREAMINFO sample rate to the 20-bit maximum");
     {
         kessoku::audio::FlacFormat packedFormat{};
-        Check(kessoku::audio::ParseFlacFormat(packedMaxRatePath, packedFormat)
+        Check(kessoku::audio::ParseFlacFormatUnchecked(packedMaxRatePath,
+                                                       packedFormat)
                   .empty(),
               "FLAC at the 20-bit sample-rate maximum parses");
         Check(packedFormat.sampleRate == 0xFFFFFu,
@@ -641,7 +645,8 @@ void TestFlacParsing(const std::wstring& dir) {
     }
     {
         kessoku::audio::FlacFormat ignored{};
-        Check(!kessoku::audio::ParseFlacFormat(truncatedPath, ignored).empty(),
+        Check(!kessoku::audio::ParseFlacFormatUnchecked(truncatedPath, ignored)
+                   .empty(),
               "truncated FLAC is rejected");
     }
 
@@ -656,7 +661,8 @@ void TestFlacParsing(const std::wstring& dir) {
     }
     {
         kessoku::audio::FlacFormat ignored{};
-        Check(!kessoku::audio::ParseFlacFormat(randomPath, ignored).empty(),
+        Check(!kessoku::audio::ParseFlacFormatUnchecked(randomPath, ignored)
+                   .empty(),
               "random bytes at a .flac path are rejected");
     }
 
@@ -666,7 +672,7 @@ void TestFlacParsing(const std::wstring& dir) {
     // same gate a real stream change does.
     {
         kessoku::audio::FlacReader reader;
-        Check(reader.Open(validPath, format, 0).empty(),
+        Check(reader.OpenUnchecked(validPath, format, 0).empty(),
               "FlacReader opens the valid fixture");
         int32_t sample = 0;
         const int32_t* channels[1] = {&sample};
@@ -678,9 +684,10 @@ void TestFlacParsing(const std::wstring& dir) {
     }
 
     kessoku::audio::FlacFormat ignored{};
-    Check(!kessoku::audio::ParseFlacFormat(L"", ignored).empty(),
+    Check(!kessoku::audio::ParseFlacFormatUnchecked(L"", ignored).empty(),
           "empty FLAC path is rejected");
-    Check(!kessoku::audio::ParseFlacFormat(dir + L"\\missing.flac", ignored)
+    Check(!kessoku::audio::ParseFlacFormatUnchecked(
+               dir + L"\\missing.flac", ignored)
                .empty(),
           "missing FLAC path is rejected");
 
@@ -689,7 +696,9 @@ void TestFlacParsing(const std::wstring& dir) {
     std::filesystem::create_directory(directoryPath, dirEc);
     Check(!dirEc, "create directory named like a FLAC file");
     if (!dirEc) {
-        Check(!kessoku::audio::ParseFlacFormat(directoryPath, ignored).empty(),
+        Check(!kessoku::audio::ParseFlacFormatUnchecked(directoryPath,
+                                                        ignored)
+                   .empty(),
               "directory at a .flac path is rejected");
     }
 }
@@ -698,17 +707,17 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring validWav = dir + L"\\valid.wav";
     const std::wstring validFlac = dir + L"\\valid.flac";
 
-    auto wavResult =
-        kessoku::library::ReadTrackMetadata(std::filesystem::path(validWav));
-    auto flacResult =
-        kessoku::library::ReadTrackMetadata(std::filesystem::path(validFlac));
+    auto wavResult = kessoku::library::ReadTrackMetadataUnchecked(
+        std::filesystem::path(validWav));
+    auto flacResult = kessoku::library::ReadTrackMetadataUnchecked(
+        std::filesystem::path(validFlac));
     Check(wavResult.IsOk(), "valid WAV metadata read succeeds");
     Check(flacResult.IsOk(), "valid FLAC metadata read succeeds");
 
     const std::wstring wavAsFlac = dir + L"\\wav_as_flac.flac";
     Check(WriteBytes(wavAsFlac, ReadBytes(validWav)),
           "copy WAV bytes to a .flac path");
-    auto wavAsFlacResult = kessoku::library::ReadTrackMetadata(
+    auto wavAsFlacResult = kessoku::library::ReadTrackMetadataUnchecked(
         std::filesystem::path(wavAsFlac));
     Check(wavAsFlacResult.IsErr(),
           "WAV content at a .flac path is rejected");
@@ -716,7 +725,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring flacAsWav = dir + L"\\flac_as_wav.wav";
     Check(WriteBytes(flacAsWav, ReadBytes(validFlac)),
           "copy FLAC bytes to a .wav path");
-    auto flacAsWavResult = kessoku::library::ReadTrackMetadata(
+    auto flacAsWavResult = kessoku::library::ReadTrackMetadataUnchecked(
         std::filesystem::path(flacAsWav));
     Check(flacAsWavResult.IsErr(),
           "FLAC content at a .wav path is rejected");
@@ -732,7 +741,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(prefixedFlac, prefixed),
               "write FLAC with bytes before the stream marker");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(prefixedFlac))
               .IsErr(),
           "FLAC without the marker at offset 0 or after ID3 is rejected");
@@ -747,7 +756,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(id3PrefixedFlac, prefixed),
               "write FLAC after an empty ID3v2 tag");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(id3PrefixedFlac))
               .IsOk(),
           "FLAC after an ID3v2 tag reads metadata");
@@ -761,12 +770,13 @@ void TestMetadataMismatches(const std::wstring& dir) {
           "write 20-bit FLAC fixture");
     {
         kessoku::audio::FlacFormat format{};
-        Check(kessoku::audio::ParseFlacFormat(twentyBitFlac, format).empty(),
+        Check(kessoku::audio::ParseFlacFormatUnchecked(twentyBitFlac, format)
+                  .empty(),
               "20-bit FLAC STREAMINFO parses");
         Check(format.bitsPerSample == 20,
               "20-bit FLAC reports 20 bits per sample");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(twentyBitFlac))
               .IsErr(),
           "library rejects a 20-bit FLAC with no PCM container");
@@ -774,7 +784,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring twentyFourBitFlac = dir + L"\\twenty_four_bit.flac";
     Check(WriteFlac(twentyFourBitFlac, 44100, 24),
           "write 24-bit FLAC fixture");
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(twentyFourBitFlac))
               .IsOk(),
           "library accepts a 24-bit FLAC");
@@ -783,10 +793,12 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring zeroWav = dir + L"\\zero.wav";
     Check(WriteBytes(zeroFlac, {}), "write zero-byte .flac fixture");
     Check(WriteBytes(zeroWav, {}), "write zero-byte .wav fixture");
-    Check(kessoku::library::ReadTrackMetadata(std::filesystem::path(zeroFlac))
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
+              std::filesystem::path(zeroFlac))
               .IsErr(),
           "zero-byte .flac metadata read fails cleanly");
-    Check(kessoku::library::ReadTrackMetadata(std::filesystem::path(zeroWav))
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
+              std::filesystem::path(zeroWav))
               .IsErr(),
           "zero-byte .wav metadata read fails cleanly");
 
@@ -796,7 +808,8 @@ void TestMetadataMismatches(const std::wstring& dir) {
     Check(WriteBytes(signedWav, {'R', 'I', 'F', 'F', 4, 0, 0, 0,
                                  'W', 'A', 'V', 'E'}),
           "write RIFF/WAVE file without chunks");
-    Check(kessoku::library::ReadTrackMetadata(std::filesystem::path(signedWav))
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
+              std::filesystem::path(signedWav))
               .IsErr(),
           "RIFF/WAVE signature without chunks is rejected");
 
@@ -810,7 +823,8 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(signedJunkWav, bytes),
               "write RIFF/WAVE file with only a JUNK chunk");
     }
-    Check(kessoku::library::ReadTrackMetadata(std::filesystem::path(signedJunkWav))
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
+              std::filesystem::path(signedJunkWav))
               .IsErr(),
           "RIFF/WAVE without a fmt chunk is rejected");
 
@@ -824,7 +838,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(hugeFmtWav, bytes),
               "write WAV with an oversized fmt chunk declaration");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(hugeFmtWav))
               .IsErr(),
           "oversized fmt WAV metadata is rejected before TagLib");
@@ -842,7 +856,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(leadingJunkWav, bytes),
               "write WAV with empty and odd-sized leading chunks");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(leadingJunkWav))
               .IsOk(),
           "WAV with leading junk chunks reads metadata");
@@ -853,7 +867,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring nonPcmWav = dir + L"\\meta_float.wav";
     Check(WriteBytes(nonPcmWav, MakeWav(3, 2, 44100, 32)),
           "write non-PCM WAV metadata fixture");
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(nonPcmWav))
               .IsErr(),
           "non-PCM WAV is rejected before listing");
@@ -865,7 +879,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(noDataWav, bytes),
               "write WAV with fmt but no data chunk");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(noDataWav))
               .IsErr(),
           "WAV without a data chunk is rejected before listing");
@@ -880,7 +894,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(truncatedDataWav, bytes),
               "write WAV whose data range exceeds the file");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(truncatedDataWav))
               .IsErr(),
           "WAV with a data range past EOF is rejected before listing");
@@ -888,7 +902,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring twelveBitWav = dir + L"\\meta_12bit.wav";
     Check(WriteBytes(twelveBitWav, MakeWav(1, 2, 44100, 12)),
           "write 12-bit WAV metadata fixture");
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(twelveBitWav))
               .IsErr(),
           "WAV without an exact PCM container is rejected before listing");
@@ -901,7 +915,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(extraFmtWav, bytes),
               "write WAV with an 18-byte fmt chunk");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(extraFmtWav))
               .IsOk(),
           "WAV with an 18-byte fmt chunk reads metadata");
@@ -915,7 +929,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
         Check(WriteBytes(shortFmtWav, bytes),
               "write WAV with a truncated fmt payload for metadata");
     }
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(shortFmtWav))
               .IsErr(),
           "truncated fmt WAV metadata is rejected before TagLib");
@@ -925,7 +939,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
     const std::wstring upperBadWav = dir + L"\\BAD.WAV";
     Check(WriteBytes(upperBadWav, {'n', 'o', 't', ' ', 'w', 'a', 'v', 'e'}),
           "write garbage uppercase .WAV fixture");
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(upperBadWav))
               .IsErr(),
           "uppercase .WAV garbage is rejected before TagLib");
@@ -935,14 +949,14 @@ void TestMetadataMismatches(const std::wstring& dir) {
     std::filesystem::create_directory(directoryWav, metadataDirEc);
     Check(!metadataDirEc, "create directory named like a WAV file");
     if (!metadataDirEc) {
-        Check(kessoku::library::ReadTrackMetadata(
+        Check(kessoku::library::ReadTrackMetadataUnchecked(
                   std::filesystem::path(directoryWav))
                   .IsErr(),
               "directory at a .wav path is rejected");
     }
 
     const std::wstring missingWav = dir + L"\\missing.wav";
-    Check(kessoku::library::ReadTrackMetadata(
+    Check(kessoku::library::ReadTrackMetadataUnchecked(
               std::filesystem::path(missingWav))
               .IsErr(),
           "missing .wav path is rejected");
@@ -959,7 +973,7 @@ void TestMetadataMismatches(const std::wstring& dir) {
             Check(false, "write random metadata fuzz fixture");
             continue;
         }
-        const auto result = kessoku::library::ReadTrackMetadata(
+        const auto result = kessoku::library::ReadTrackMetadataUnchecked(
             std::filesystem::path(path));
         if (result.IsOk()) {
             Check(false, "random metadata fuzz fixture is rejected");
@@ -988,7 +1002,7 @@ void TestParserFuzz(const std::wstring& dir) {
         kessoku::audio::WavFormat wavFormat{};
         kessoku::audio::FlacFormat flacFormat{};
         (void)ParseWav(wavPath, wavFormat);
-        (void)kessoku::audio::ParseFlacFormat(flacPath, flacFormat);
+        (void)kessoku::audio::ParseFlacFormatUnchecked(flacPath, flacFormat);
     }
     Check(true, "random parser fuzz corpus completes without crashing");
 }
@@ -1062,7 +1076,7 @@ void TestTruncationAndMutationSweep(const std::wstring& dir) {
             break;
         }
         kessoku::audio::FlacFormat format{};
-        (void)kessoku::audio::ParseFlacFormat(flacSweepPath, format);
+        (void)kessoku::audio::ParseFlacFormatUnchecked(flacSweepPath, format);
     }
     Check(sweepOk, "FLAC truncation sweep completes without crashing");
 
@@ -1093,7 +1107,8 @@ void TestTruncationAndMutationSweep(const std::wstring& dir) {
             kessoku::audio::WavFileInfo info{};
             std::string error;
             const auto validation =
-                kessoku::audio::ParseWavFile(wavSweepPath, info, error);
+                kessoku::audio::ParseWavFileUnchecked(wavSweepPath, info,
+                                                      error);
 
             if (structuralId) {
                 if (validation == kessoku::audio::WavValidation::Ok) {
@@ -1133,7 +1148,7 @@ void TestTruncationAndMutationSweep(const std::wstring& dir) {
 
             kessoku::audio::FlacFormat format{};
             const std::string error =
-                kessoku::audio::ParseFlacFormat(flacSweepPath, format);
+                kessoku::audio::ParseFlacFormatUnchecked(flacSweepPath, format);
             if (error.empty()) {
                 if (offset < 4 || !FlacFormatIsConsistent(format)) {
                     mutationOk = false;
@@ -1164,7 +1179,7 @@ void TestTruncationAndMutationSweep(const std::wstring& dir) {
                 break;
             }
             const auto result =
-                kessoku::library::ReadTrackMetadata(wavSweepPath);
+                kessoku::library::ReadTrackMetadataUnchecked(wavSweepPath);
             if (result.IsErr() && result.GetError().message.empty()) {
                 mutationOk = false;
                 break;
@@ -1194,7 +1209,7 @@ void TestTruncationAndMutationSweep(const std::wstring& dir) {
                 break;
             }
             const auto result =
-                kessoku::library::ReadTrackMetadata(flacSweepPath);
+                kessoku::library::ReadTrackMetadataUnchecked(flacSweepPath);
             if (result.IsErr() && result.GetError().message.empty()) {
                 mutationOk = false;
                 break;
