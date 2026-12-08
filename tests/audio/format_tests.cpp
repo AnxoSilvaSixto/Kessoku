@@ -683,6 +683,25 @@ void TestFlacParsing(const std::wstring& dir) {
         reader.Close();
     }
 
+    // A moved FlacReader must keep libFLAC's clientData pointed at the new
+    // object. Before the box-and-rebind fix, the decoder still called into
+    // the moved-from reader, so ReadFrames always saw an empty FIFO.
+    {
+        kessoku::audio::FlacReader reader;
+        Check(reader.OpenUnchecked(validPath, format, 0).empty(),
+              "FlacReader opens the valid fixture for the move test");
+        kessoku::audio::FlacReader moved(std::move(reader));
+        Check(moved.IsOpen(), "moved FlacReader still reports an open stream");
+
+        const uint32_t maxFrames = 1024;
+        std::vector<uint8_t> pcm(
+            static_cast<size_t>(maxFrames) * format.channelCount *
+            (format.bitsPerSample / 8));
+        Check(moved.ReadFrames(pcm.data(), maxFrames) > 0,
+              "moved FlacReader decodes through its rebound client data");
+        moved.Close();
+    }
+
     kessoku::audio::FlacFormat ignored{};
     Check(!kessoku::audio::ParseFlacFormatUnchecked(L"", ignored).empty(),
           "empty FLAC path is rejected");

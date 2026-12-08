@@ -116,6 +116,11 @@ private:
     uint32_t FifoFramesLocked() const;
 
     void* decoder_ = nullptr; // FLAC__StreamDecoder*, guarded by mutex_
+    // Heap-allocated FlacReader* handed to libFLAC as clientData. The value
+    // behind the pointer is rebound on move, so callbacks never follow a
+    // moved-from FlacReader. libFLAC has no stream-decoder client-data
+    // setter, so the box itself must stay stable for the decoder's lifetime.
+    void* clientData_ = nullptr;
     void* file_ = nullptr;    // duplicated HANDLE, guarded by mutex_
     uint64_t streamOffset_ = 0;
     uint64_t streamLength_ = 0;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace kessoku::audio {
 
@@ -135,12 +136,23 @@ std::string ParseFlacStreamInfo(HANDLE file, FlacFormat& out) {
     return {};
 }
 
+// libFLAC stores clientData by value at init time, so the pointer itself is
+// stable across moves; the FlacReader* it points to is what gets rebound.
+FlacReader* FlacReaderFromClientData(void* clientData) {
+    if (clientData == nullptr) {
+        return nullptr;
+    }
+    return *static_cast<FlacReader**>(clientData);
+}
+
 FLAC__StreamDecoderWriteStatus FlacWriteCallback(
     const FLAC__StreamDecoder* /*decoder*/, const FLAC__Frame* frame,
     const FLAC__int32* const buffer[], void* clientData) {
-    auto* self = static_cast<FlacReader*>(clientData);
-    if (frame == nullptr || buffer == nullptr) {
-        self->FlagDecodeError();
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    if (self == nullptr || frame == nullptr || buffer == nullptr) {
+        if (self != nullptr) {
+            self->FlagDecodeError();
+        }
         return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
     }
     const bool ok = self->PushDecodedFrame(frame->header.channels,
@@ -155,40 +167,62 @@ FLAC__StreamDecoderWriteStatus FlacWriteCallback(
 FLAC__StreamDecoderReadStatus FlacReadCallback(
     const FLAC__StreamDecoder* /*decoder*/, FLAC__byte buffer[], size_t* bytes,
     void* clientData) {
-    return static_cast<FLAC__StreamDecoderReadStatus>(
-        static_cast<FlacReader*>(clientData)->IoRead(buffer, bytes));
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    if (self == nullptr) {
+        if (bytes != nullptr) {
+            *bytes = 0;
+        }
+        return FLAC__STREAM_DECODER_READ_STATUS_ABORT;
+    }
+    return static_cast<FLAC__StreamDecoderReadStatus>(self->IoRead(buffer, bytes));
 }
 
 FLAC__StreamDecoderSeekStatus FlacSeekCallback(
     const FLAC__StreamDecoder* /*decoder*/, FLAC__uint64 absoluteByteOffset,
     void* clientData) {
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    if (self == nullptr) {
+        return FLAC__STREAM_DECODER_SEEK_STATUS_ERROR;
+    }
     return static_cast<FLAC__StreamDecoderSeekStatus>(
-        static_cast<FlacReader*>(clientData)->IoSeek(absoluteByteOffset));
+        self->IoSeek(absoluteByteOffset));
 }
 
 FLAC__StreamDecoderTellStatus FlacTellCallback(
     const FLAC__StreamDecoder* /*decoder*/, FLAC__uint64* absoluteByteOffset,
     void* clientData) {
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    if (self == nullptr) {
+        return FLAC__STREAM_DECODER_TELL_STATUS_ERROR;
+    }
     return static_cast<FLAC__StreamDecoderTellStatus>(
-        static_cast<FlacReader*>(clientData)->IoTell(absoluteByteOffset));
+        self->IoTell(absoluteByteOffset));
 }
 
 FLAC__StreamDecoderLengthStatus FlacLengthCallback(
     const FLAC__StreamDecoder* /*decoder*/, FLAC__uint64* streamLength,
     void* clientData) {
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    if (self == nullptr) {
+        return FLAC__STREAM_DECODER_LENGTH_STATUS_ERROR;
+    }
     return static_cast<FLAC__StreamDecoderLengthStatus>(
-        static_cast<FlacReader*>(clientData)->IoLength(streamLength));
+        self->IoLength(streamLength));
 }
 
 FLAC__bool FlacEofCallback(const FLAC__StreamDecoder* /*decoder*/,
                            void* clientData) {
-    return static_cast<FlacReader*>(clientData)->IoEof() != 0;
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    return self != nullptr && self->IoEof() != 0;
 }
 
 void FlacErrorCallback(const FLAC__StreamDecoder* /*decoder*/,
                        FLAC__StreamDecoderErrorStatus /*status*/,
                        void* clientData) {
-    static_cast<FlacReader*>(clientData)->FlagDecodeError();
+    auto* self = static_cast<FlacReader*>(FlacReaderFromClientData(clientData));
+    if (self != nullptr) {
+        self->FlagDecodeError();
+    }
 }
 
 } // namespace
@@ -287,6 +321,7 @@ bool AppendFlacFramePcm(std::vector<uint8_t>& out,
 FlacReader::FlacReader(FlacReader&& other) noexcept {
     std::lock_guard<std::mutex> lock(other.mutex_);
     decoder_ = other.decoder_;
+    clientData_ = other.clientData_;
     file_ = other.file_;
     streamOffset_ = other.streamOffset_;
     streamLength_ = other.streamLength_;
@@ -299,12 +334,20 @@ FlacReader::FlacReader(FlacReader&& other) noexcept {
     channelCount_ = other.channelCount_;
     sampleRate_ = other.sampleRate_;
     other.decoder_ = nullptr;
+    other.clientData_ = nullptr;
     other.file_ = nullptr;
     other.streamOffset_ = 0;
     other.streamLength_ = 0;
     other.fifoStart_ = 0;
     other.eof_ = false;
     other.error_ = false;
+
+    // The decoder captured the old object as clientData. Point it at this
+    // object instead; the box itself is unchanged, so no libFLAC setter is
+    // needed (the stream decoder API has none).
+    if (clientData_ != nullptr) {
+        *static_cast<FlacReader**>(clientData_) = this;
+    }
 }
 
 FlacReader::~FlacReader() {
@@ -350,6 +393,16 @@ std::string FlacReader::Open(void* handle, const FlacFormat& fmt,
         return "Could not seek to the FLAC stream marker";
     }
 
+    // libFLAC captures clientData at init and has no setter on the stream
+    // decoder, so hand it this stable box. The move constructor rebinds the
+    // FlacReader* behind the box instead of leaving callbacks pointed at a
+    // moved-from object.
+    clientData_ = new (std::nothrow) FlacReader*(this);
+    if (clientData_ == nullptr) {
+        CloseLocked();
+        return "Could not allocate FLAC decoder context";
+    }
+
     auto* decoder = FLAC__stream_decoder_new();
     if (decoder == nullptr) {
         CloseLocked();
@@ -361,7 +414,7 @@ std::string FlacReader::Open(void* handle, const FlacFormat& fmt,
         FLAC__stream_decoder_init_stream(
             decoder, &FlacReadCallback, &FlacSeekCallback, &FlacTellCallback,
             &FlacLengthCallback, &FlacEofCallback, &FlacWriteCallback,
-            nullptr, &FlacErrorCallback, this);
+            nullptr, &FlacErrorCallback, clientData_);
     if (initStatus != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
         FLAC__stream_decoder_delete(decoder);
         decoder_ = nullptr;
@@ -415,6 +468,11 @@ void FlacReader::CloseLocked() {
         FLAC__stream_decoder_finish(decoder);
         FLAC__stream_decoder_delete(decoder);
         decoder_ = nullptr;
+    }
+    if (clientData_ != nullptr) {
+        // The decoder no longer exists, so no callback can be using the box.
+        delete static_cast<FlacReader**>(clientData_);
+        clientData_ = nullptr;
     }
     if (file_ != nullptr) {
         CloseHandle(static_cast<HANDLE>(file_));
