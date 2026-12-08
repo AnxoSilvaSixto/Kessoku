@@ -776,8 +776,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 
     MainWindow win;
     RECT rc = { 0, 0, 800, 600 };
-    win.Create(nullptr, rc, L"Kessoku",
-               WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+    if (win.Create(nullptr, rc, L"Kessoku",
+                   WS_OVERLAPPEDWINDOW | WS_VISIBLE) == nullptr) {
+        _Module.Term();
+        CoUninitialize();
+        return 1;
+    }
 
     while (true) {
         std::wstring folder = PickFolder(win.m_hWnd);
@@ -785,8 +789,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             // Cancel or picker failure: destroy the window and exit 0
             // through the normal teardown (WM_DESTROY posts the quit
             // message that ends the loop below). A bad folder still
-            // re-prompts; only the empty pick exits.
-            win.DestroyWindow();
+            // re-prompts; only the empty pick exits. The owner can already
+            // be gone when the picker is dismissed (for example, the shell
+            // closed the owner while the modal dialog was up), so guard
+            // the destroy: CWindow::DestroyWindow() asserts on a stale
+            // handle.
+            if (win.IsWindow()) {
+                win.DestroyWindow();
+            }
             break;
         }
 
