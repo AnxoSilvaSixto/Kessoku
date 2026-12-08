@@ -26,6 +26,10 @@
 #include <vector>
 #include <string>
 
+#if defined(__AVX2__)
+#include <intrin.h>
+#endif
+
 CAppModule _Module;
 
 static constexpr UINT WM_SCAN_COMPLETE = WM_APP + 1;
@@ -705,10 +709,51 @@ void RunScanAndPost(HWND hWnd, kessoku::core::LibraryRoot root)
     // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
 }
 
+#if defined(__AVX2__)
+// Release and RelWithDebInfo are compiled with /arch:AVX2 and the deployed
+// dependency DLLs are built the same way, so a machine without AVX2 faults
+// before the window appears. Check the CPU and the OS's YMM-state support
+// up front and fail with a message instead. Debug and ASan builds do not
+// define __AVX2__ and skip this check.
+bool CpuSupportsAvx2()
+{
+    int regs[4] = {};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) {
+        return false;
+    }
+
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx = (regs[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx) {
+        return false;
+    }
+
+    // XCR0 bits 1 (SSE) and 2 (AVX): the OS saves XMM and YMM state.
+    if ((_xgetbv(0) & 0x6) != 0x6) {
+        return false;
+    }
+
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1 << 5)) != 0; // EBX bit 5: AVX2
+}
+#endif
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 {
+#if defined(__AVX2__)
+    if (!CpuSupportsAvx2()) {
+        ::MessageBoxW(nullptr,
+                      L"Kessoku requires an AVX2-capable CPU with OS support "
+                      L"for AVX state. This build cannot run on this machine.",
+                      L"Kessoku", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+#endif
+
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     _Module.Init(nullptr, hInstance);

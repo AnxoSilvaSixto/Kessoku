@@ -37,8 +37,10 @@ Release and RelWithDebInfo builds are tuned for this machine's Zen 3 CPU:
 MSVC uses `/O2 /Ob3 /Oi /Ot /GF /Gy /Gw /Zc:inline /arch:AVX2 /fp:fast`,
 with `/GL` + `/LTCG /OPT:REF /OPT:ICF` whole-program optimization and a
 non-incremental linker. The resulting binaries require an AVX2-capable CPU;
-they are not portable to older x64 hardware. Release builds can additionally
-consume a local profile-guided optimization database (see below).
+they are not portable to older x64 hardware. Release builds check for AVX2
+and OS AVX-state support at startup and exit with an error dialog instead of
+faulting when either is missing. Release builds can additionally consume a
+local profile-guided optimization database (see below).
 
 The app-side `/arch:AVX2` and `/fp:fast` flags live in `CMakeLists.txt`. A
 build for a different CPU must change those flags as well as use a matching
