@@ -59,6 +59,7 @@ public:
           currentFrame_(other.currentFrame_),
           ownsCom_(other.ownsCom_),
           ownerThreadId_(other.ownerThreadId_),
+          lastStreamError_(std::move(other.lastStreamError_)),
           state_(other.state_.load()) {
         // A live render thread captured `&other` when Play() started it, so
         // transferring that thread to a new Player would leave it reading
@@ -117,6 +118,13 @@ public:
     // Get the current playback state.
     PlaybackState GetState() const noexcept;
 
+    // Returns the render-thread source failure that stopped playback early
+    // (the source could not be opened, or a read/decode failed mid-stream),
+    // or an empty string when the last run ended cleanly or never failed.
+    // Valid after GetState() reports Stopped and before Play() starts the
+    // next run; Stop() does not clear it. Call from the owner thread.
+    std::string GetLastStreamError() const;
+
     // Get the current playback position in frames.
     uint32_t GetPosition() const;
 
@@ -146,6 +154,10 @@ private:
     // Internal: render thread entry point (called by std::thread).
     void RenderThreadEntry();
 
+    // Record the render-thread failure that ended playback. Safe to call
+    // from the render thread; GetLastStreamError() takes the same mutex.
+    void SetLastStreamError(std::string message);
+
     // Fill one buffer from the WAV file and push it to the audio device.
     // Returns true if there is more data to play, false at end of file or on
     // a terminal buffer error. A false return latches Stopped or DeviceLost
@@ -163,13 +175,17 @@ private:
     void HandleDeviceLost();
 
     // Open the WAV file for reading from the beginning (or from seek position).
-    void OpenWavFile();
+    // Returns an error message when the file could not be opened or
+    // repositioned; empty on success.
+    std::string OpenWavFile();
 
     // Read frames from the WAV file into a buffer.
     uint32_t ReadFrames(uint8_t* buffer, uint32_t maxFrames);
 
     // Open the FLAC stream for decoding from the current position.
-    void OpenFlacFile();
+    // Returns an error message when the stream could not be opened; empty
+    // on success.
+    std::string OpenFlacFile();
 
     // COM pointers
     void* pEnumerator_ = nullptr;
@@ -265,6 +281,14 @@ private:
     // Debug-only check that the caller runs on ownerThreadId_. No-op in
     // release (assert compiled out) and for moved-from objects (ID 0).
     void AssertCallingThread() const noexcept;
+
+    // Set by the render thread when a source open/read/decode failure ends
+    // playback; read by the owner thread after the state reaches Stopped.
+    // Guarded by streamErrorMutex_ because the render thread writes it while
+    // the owner thread polls. Play() clears it; Stop() deliberately does not,
+    // so the UI can still report why the stream ended after cleanup.
+    mutable std::mutex streamErrorMutex_;
+    std::string lastStreamError_;
 
     // Read/written from both the API thread and the render thread without
     // any higher-level lock, so atomic. Load/store only; transitions are

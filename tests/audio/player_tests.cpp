@@ -900,11 +900,67 @@ void RunWavTruncatedAfterCreateTest() {
             CHECK(player.GetState() ==
                       kessoku::audio::PlaybackState::Stopped,
                   "Truncated WAV lands in Stopped");
+            CHECK(!player.GetLastStreamError().empty(),
+                  "Truncated WAV reports a stream error");
         }
         (void)player.Stop();
     }
 
     CleanupTempWav(wavPath);
+}
+
+// Test 35: a FLAC truncated after Create() must fail the render-thread open
+// deterministically and report the cause. Before the stream-error channel,
+// the render thread closed the decoder, latched Stopped, and the UI showed
+// "Finished" exactly as if the track had played to its end.
+void RunFlacTruncatedBeforePlayTest() {
+    std::wstring flacPath = CreateTempFlac(
+        L"\\kessoku_test_player35_", 44100, 16, 2, 44100);
+    CHECK(!flacPath.empty(), "Create temp FLAC for pre-play truncation test");
+    if (flacPath.empty()) {
+        return;
+    }
+
+    auto result = kessoku::audio::Player::CreateUnchecked(flacPath);
+    if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
+        ReportSkip("SKIP: pre-play FLAC truncation test "
+                   "(no compatible exclusive-mode audio device)\n");
+    } else {
+        CHECK(result.IsOk(), "Player::Create succeeds before FLAC truncation");
+    }
+
+    if (result.IsOk()) {
+        auto& player = result.Value();
+        // Keep only the fLaC marker: Create() has already parsed STREAMINFO
+        // from the original file, but the render-thread decoder cannot.
+        const bool truncated = TruncateFile(flacPath, 4);
+        CHECK(truncated, "Truncate FLAC after Create()");
+
+        auto playStatus = player.Play();
+        CHECK(playStatus.IsOk(), "Play() for pre-play truncated FLAC");
+
+        bool leftPlaying = false;
+        for (int i = 0; i < 60; ++i) {
+            if (player.GetState() !=
+                kessoku::audio::PlaybackState::Playing) {
+                leftPlaying = true;
+                break;
+            }
+            Sleep(50);
+        }
+        CHECK(leftPlaying,
+              "Player leaves Playing after the FLAC open failure");
+        if (leftPlaying) {
+            CHECK(player.GetState() ==
+                      kessoku::audio::PlaybackState::Stopped,
+                  "Pre-play truncated FLAC lands in Stopped");
+            CHECK(!player.GetLastStreamError().empty(),
+                  "FLAC open failure reaches GetLastStreamError()");
+        }
+        (void)player.Stop();
+    }
+
+    CleanupTempFlac(flacPath);
 }
 
 // Test 30: seeking to the end of a FLAC must succeed. libFLAC rejects
@@ -2919,6 +2975,9 @@ int main() {
 
     // --- Test 34: an unrestorable failed seek ends the stream ---
     RunFlacSeekRestoreFailureTest();
+
+    // --- Test 35: a FLAC truncated after Create() reports the open failure ---
+    RunFlacTruncatedBeforePlayTest();
 
     std::wprintf(L"\n=== Results: %d failures ===\n", gFailures);
     return SuiteExitCode(gFailures);

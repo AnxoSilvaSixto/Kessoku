@@ -445,12 +445,22 @@ private:
             return;
         }
         if (state == kessoku::audio::PlaybackState::Stopped) {
-            // Only reachable as a natural end of track: every UI-initiated
-            // Stop() goes through StopTrack(), which resets m_player and
-            // kills the timer synchronously. Release the exclusive stream
-            // now rather than holding it while idle, and reset the position
-            // display to the start (Stop() zeroes the frame counter).
-            m_statusLabel.SetWindowTextW(L"Finished");
+            // Only reachable as a natural end of track or a render-thread
+            // source failure: every UI-initiated Stop() goes through
+            // StopTrack(), which resets m_player and kills the timer
+            // synchronously. Check the error channel before releasing the
+            // stream; Stop() deliberately keeps the message readable.
+            const std::string streamError = m_player->GetLastStreamError();
+            if (!streamError.empty()) {
+                m_statusLabel.SetWindowTextW(L"Playback stopped.");
+                ::MessageBoxW(m_hWnd, WidenErrorMessage(streamError).c_str(),
+                              L"Playback error", MB_OK | MB_ICONERROR);
+            } else {
+                m_statusLabel.SetWindowTextW(L"Finished");
+            }
+            // Release the exclusive stream now rather than holding it while
+            // idle, and reset the position display to the start (Stop()
+            // zeroes the frame counter).
             (void)m_player->Stop();
             m_player.reset();
             KillTimer(kPositionTimerId);

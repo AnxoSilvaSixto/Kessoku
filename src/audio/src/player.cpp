@@ -646,6 +646,11 @@ core::Status Player::Play() {
         filePosition_ = 0;
     }
 
+    // A new run starts with a clean error slate; the previous failure stays
+    // readable until this point so the UI can report it after the state
+    // reaches Stopped.
+    SetLastStreamError({});
+
     if (renderThread_.joinable()) {
         // Natural end-of-stream leaves a finished-but-joinable thread
         // behind with no Stop() in between. Join it before spawning the
@@ -948,6 +953,17 @@ PlaybackState Player::GetState() const noexcept {
     return state_.load();
 }
 
+std::string Player::GetLastStreamError() const {
+    AssertCallingThread();
+    std::lock_guard<std::mutex> lock(streamErrorMutex_);
+    return lastStreamError_;
+}
+
+void Player::SetLastStreamError(std::string message) {
+    std::lock_guard<std::mutex> lock(streamErrorMutex_);
+    lastStreamError_ = std::move(message);
+}
+
 uint32_t Player::GetPosition() const {
     AssertCallingThread();
     std::lock_guard<std::mutex> lock(positionMutex_);
@@ -972,19 +988,20 @@ void Player::RenderThreadEntry() {
     MmcssRegistration mmcss;
 
     if (sourceKind_ == SourceKind::Flac) {
-        OpenFlacFile();
+        const std::string openError = OpenFlacFile();
         if (!flacReader_.IsOpen()) {
+            SetLastStreamError(openError.empty()
+                                   ? "Could not open FLAC stream"
+                                   : openError);
             state_ = PlaybackState::Stopped;
             return;
         }
     } else {
-        OpenWavFile();
-        {
-            std::lock_guard<std::mutex> lock(positionMutex_);
-            if (!hFile_) {
-                state_ = PlaybackState::Stopped;
-                return;
-            }
+        const std::string openError = OpenWavFile();
+        if (!openError.empty()) {
+            SetLastStreamError(openError);
+            state_ = PlaybackState::Stopped;
+            return;
         }
     }
 
@@ -1134,7 +1151,7 @@ Player::~Player() {
     (void)Stop();
 }
 
-void Player::OpenWavFile() {
+std::string Player::OpenWavFile() {
     // Holds positionMutex_ across handle creation + seek so a concurrent
     // Seek() (same mutex) cannot reposition a half-opened handle or miss
     // the new filePosition_.
@@ -1157,7 +1174,7 @@ void Player::OpenWavFile() {
     if (newFile == nullptr) {
         hFile_ = nullptr;
         audioError_ = false;
-        return;
+        return "Could not open WAV file for playback";
     }
     hFile_ = newFile;
     audioError_ = false;
@@ -1165,22 +1182,29 @@ void Player::OpenWavFile() {
     // Seek to data chunk start + filePosition_
     LARGE_INTEGER dataStart;
     dataStart.QuadPart = static_cast<LONGLONG>(dataChunkOffset_);
-    SetFilePointerEx(hFile_, dataStart, nullptr, FILE_BEGIN);
-
     LARGE_INTEGER filePos;
     filePos.QuadPart = static_cast<LONGLONG>(filePosition_);
-    SetFilePointerEx(hFile_, filePos, nullptr, FILE_CURRENT);
+    if (!SetFilePointerEx(hFile_, dataStart, nullptr, FILE_BEGIN) ||
+        !SetFilePointerEx(hFile_, filePos, nullptr, FILE_CURRENT)) {
+        // Reading from an unspecified position would play the wrong audio;
+        // report it instead of letting the render loop treat it as data.
+        CloseHandle(hFile_);
+        hFile_ = nullptr;
+        return "Could not seek WAV file for playback";
+    }
+    return {};
 }
 
-void Player::OpenFlacFile() {
-    // Open failure is reported via IsOpen(), checked by RenderThreadEntry;
-    // there is no error channel back from the render thread.
+std::string Player::OpenFlacFile() {
     // Reads currentFrame_ under lock; holds the lock across Open so a
     // concurrent Seek() serializes after the open instead of seeking a
-    // decoder that is about to be replaced.
+    // decoder that is about to be replaced. The caller reports the returned
+    // message through GetLastStreamError() when Open fails.
     std::lock_guard<std::mutex> lock(positionMutex_);
-    flacReader_.Open(source_.get(), flacFormat_, currentFrame_);
+    std::string error =
+        flacReader_.Open(source_.get(), flacFormat_, currentFrame_);
     audioError_ = false;
+    return error;
 }
 
 uint32_t Player::ReadFrames(uint8_t* buffer, uint32_t maxFrames) {
@@ -1250,6 +1274,7 @@ bool Player::RenderIteration() {
     // store between the read and the += and lose either update.
     uint32_t framesRead = 0;
     bool more = false;
+    bool streamFailed = false;
     {
         std::lock_guard<std::mutex> lock(positionMutex_);
         uint32_t remaining = (currentFrame_ < totalFrames_)
@@ -1279,7 +1304,16 @@ bool Player::RenderIteration() {
                 : audioError_;
         if (framesRead == 0 && sourceEnded) {
             more = false;
+            streamFailed = sourceKind_ == SourceKind::Flac
+                               ? flacReader_.HadError()
+                               : audioError_;
         }
+    }
+
+    if (streamFailed) {
+        SetLastStreamError(sourceKind_ == SourceKind::Flac
+                               ? "FLAC decode failed"
+                               : "Could not read WAV audio data");
     }
 
     DWORD flags = 0;
