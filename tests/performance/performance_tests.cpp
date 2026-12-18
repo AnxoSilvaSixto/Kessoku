@@ -270,14 +270,15 @@ double MeasureWorstMs(int iterations, Fn&& action) {
 template <typename Fn>
 void Report(const char* name, int iterations, Fn&& action) {
     const double ms = MeasureWorstMs(iterations, action);
-    const bool measuredOk = ms <= kDohertyThresholdMs;
     if (!kEnforceDohertyThreshold) {
-        ReportSkip("SKIP: %-48s %8.2f ms (ASan build, Doherty budget not "
+        // The ASan suite executes every workload and reports the measurement,
+        // but has no pass/fail budget assertion. It is not skipped.
+        printf("MEASURE: %-46s %8.2f ms (ASan build, Doherty budget not "
                "enforced)\n",
                name, ms);
         return;
     }
-    const bool ok = measuredOk;
+    const bool ok = ms <= kDohertyThresholdMs;
     printf("%s: %-48s %8.2f ms (Doherty budget %.0f ms)\n",
            ok ? "PASS" : "FAIL", name, ms, kDohertyThresholdMs);
     if (!ok) {
@@ -574,12 +575,6 @@ void RunLaunchScaleProbe() {
     constexpr int kTracksPerAlbum = 250;
     constexpr int kExpectedTracks =
         kArtists * kAlbumsPerArtist * kTracksPerAlbum;
-
-    if (!kEnforceDohertyThreshold) {
-        ReportSkip("SKIP: %-48s (ASan build, probe not run)\n",
-                   "launch probe for 10,000 tagged tracks");
-        return;
-    }
 
     TempDir dir(CreateUniqueTempDir(L"kessoku_perf_launch_10k_"));
     Check(dir.valid(), "create 10,000-track launch temp directory");

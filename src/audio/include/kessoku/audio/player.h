@@ -24,10 +24,49 @@ enum class PlaybackState {
     DeviceLost
 };
 
+// Why playback left Playing/Paused for a terminal state. "Finished" is only
+// truthful for CleanEndOfStream; every failure is distinguishable from a
+// clean end without relying on an error string being non-empty.
+enum class StopReason {
+    None,
+    CleanEndOfStream,
+    StoppedByUser,
+    SourceError,
+    DeviceLost
+};
+
 enum class SourceKind {
     Wav,
     Flac
 };
+
+namespace detail {
+
+// Minimal fault-injection seam for Player file I/O. Production code leaves
+// this null and calls the Win32 APIs directly; tests install a hook solely to
+// make SetFilePointerEx/ReadFile fail deterministically. Hooks are process-
+// global and must be cleared before the test ends.
+struct PlayerIoHooks {
+    // Return false to simulate a failed seek at `distance` from `moveMethod`
+    // (FILE_BEGIN/FILE_CURRENT/FILE_END).
+    bool (*seek)(void* handle, int64_t distance, uint32_t moveMethod) = nullptr;
+    // Return false to simulate an I/O failure; on success set *bytesRead.
+    bool (*read)(void* handle, void* buffer, uint32_t bytes,
+                 uint32_t* bytesRead) = nullptr;
+    // Return an HRESULT (as int32_t) to simulate an exclusive-mode audio
+    // client failure. `renderClient` is IAudioRenderClient* and
+    // `audioClient` is IAudioClient*. Used by device-loss and finish-failure
+    // tests; production never installs these.
+    int32_t (*getBuffer)(void* renderClient, uint32_t frames,
+                         void** data) = nullptr;
+    int32_t (*releaseBuffer)(void* renderClient, uint32_t frames,
+                             uint32_t flags) = nullptr;
+    int32_t (*stopAudioClient)(void* audioClient) = nullptr;
+};
+
+void SetPlayerIoHooksForTest(const PlayerIoHooks* hooks) noexcept;
+
+} // namespace detail
 
 class Player {
 public:
@@ -57,9 +96,12 @@ public:
           bytesPerFrame_(other.bytesPerFrame_),
           silenceByte_(other.silenceByte_),
           currentFrame_(other.currentFrame_),
+          audioError_(other.audioError_),
           ownsCom_(other.ownsCom_),
           ownerThreadId_(other.ownerThreadId_),
           lastStreamError_(std::move(other.lastStreamError_)),
+          stopReason_(other.stopReason_.load()),
+          devicePeriod100ns_(other.devicePeriod100ns_),
           state_(other.state_.load()) {
         // A live render thread captured `&other` when Play() started it, so
         // transferring that thread to a new Player would leave it reading
@@ -80,6 +122,7 @@ public:
         other.currentFrame_ = 0;
         other.ownsCom_ = false;
         other.ownerThreadId_ = 0;
+        other.stopReason_.store(StopReason::None);
         other.state_.store(PlaybackState::Stopped);
     }
 
@@ -125,6 +168,11 @@ public:
     // next run; Stop() does not clear it. Call from the owner thread.
     std::string GetLastStreamError() const;
 
+    // Terminal reason for the last run. CleanEndOfStream is the only value
+    // that maps to "Finished"; SourceError/DeviceLost are failures and
+    // StoppedByUser records an explicit Stop().
+    StopReason GetStopReason() const;
+
     // Get the current playback position in frames.
     uint32_t GetPosition() const;
 
@@ -157,6 +205,7 @@ private:
     // Record the render-thread failure that ended playback. Safe to call
     // from the render thread; GetLastStreamError() takes the same mutex.
     void SetLastStreamError(std::string message);
+    void SetStopReason(StopReason reason);
 
     // Fill one buffer from the WAV file and push it to the audio device.
     // Returns true if there is more data to play, false at end of file or on
@@ -168,8 +217,9 @@ private:
     // Latch the terminal state for a render-thread exit and let the last
     // buffer play before stopping the client. Caller holds renderMutex_, so
     // this cannot interleave with Pause() publishing Paused under the same
-    // lock. deviceGone selects DeviceLost instead of Stopped.
-    void FinishStreamLocked(bool deviceGone);
+    // lock. deviceGone selects DeviceLost instead of Stopped; reason is
+    // recorded for non-device-loss exits (CleanEndOfStream or SourceError).
+    void FinishStreamLocked(bool deviceGone, StopReason reason);
 
     // Handle device invalidation: transition to DeviceLost state.
     void HandleDeviceLost();
@@ -289,6 +339,13 @@ private:
     // so the UI can still report why the stream ended after cleanup.
     mutable std::mutex streamErrorMutex_;
     std::string lastStreamError_;
+    // Terminal stop cause; atomic so GetStopReason() stays lock-free-safe
+    // alongside the existing state_ reads. None until a run terminates.
+    std::atomic<StopReason> stopReason_ = StopReason::None;
+    // Negotiated device period in 100-ns units, cached from Create() so the
+    // render thread's tail drain does not depend on a mid-teardown
+    // GetDevicePeriod() call succeeding.
+    int64_t devicePeriod100ns_ = 0;
 
     // Read/written from both the API thread and the render thread without
     // any higher-level lock, so atomic. Load/store only; transitions are

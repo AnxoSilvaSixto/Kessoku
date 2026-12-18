@@ -1,5 +1,6 @@
 add_library(kessoku_audio STATIC
     src/player.cpp
+    src/format_policy.cpp
     src/wav_format.cpp
     src/flac_format.cpp
 )

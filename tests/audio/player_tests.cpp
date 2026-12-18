@@ -1276,6 +1276,238 @@ void RunFlacSeekRestoreFailureTest() {
     CleanupTempFlac(flacPath);
 }
 
+// Deterministic file-I/O fault injection for the F-04 failure paths. These
+// need an exclusive-mode device for Player::Create, but no real disk error:
+// the hook is installed only after playback is paused, so the fixture itself
+// always opens and seeks normally.
+int gSeekHookCalls = 0;
+
+bool FailFirstSeekHook(void* handle, int64_t distance,
+                       uint32_t moveMethod) {
+    ++gSeekHookCalls;
+    if (gSeekHookCalls == 1) {
+        return false;
+    }
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(distance);
+    return SetFilePointerEx(static_cast<HANDLE>(handle), position, nullptr,
+                            static_cast<DWORD>(moveMethod)) != FALSE;
+}
+
+bool FailEverySeekHook(void*, int64_t, uint32_t) { return false; }
+
+bool FailEveryReadHook(void*, void*, uint32_t, uint32_t* bytesRead) {
+    if (bytesRead != nullptr) {
+        *bytesRead = 0;
+    }
+    return false;
+}
+
+int32_t DeviceInvalidatedGetBufferHook(void*, uint32_t, void** data) {
+    if (data != nullptr) {
+        *data = nullptr;
+    }
+    return static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED);
+}
+
+int32_t FailStopAudioClientHook(void*) {
+    return static_cast<int32_t>(E_FAIL);
+}
+
+void RunPlayerIoFailureTests() {
+    using kessoku::audio::detail::PlayerIoHooks;
+    using kessoku::audio::detail::SetPlayerIoHooksForTest;
+    using kessoku::audio::PlaybackState;
+    using kessoku::audio::StopReason;
+
+    // WAV seek: a failed target seek must leave the reported position
+    // unchanged; when even the restore seek fails, the stream must end with
+    // an explicit source error rather than look like a clean finish.
+    {
+        std::wstring wavPath = CreateTempWav(
+            L"\\kessoku_test_player36_", 44100, 16, 2, 441000);
+        CHECK(!wavPath.empty(), "Create temp WAV for seek-fault test");
+        if (!wavPath.empty()) {
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
+            if (result.IsErr() &&
+                IsEnvironmentSkipCode(result.GetError().code)) {
+                ReportSkip("SKIP: WAV seek-fault test "
+                           "(no compatible exclusive-mode audio device)\n");
+            } else {
+                CHECK(result.IsOk(), "Player::Create for WAV seek-fault test");
+            }
+
+            if (result.IsOk()) {
+                auto player = std::move(result.Value());
+                CHECK(player.Play().IsOk(), "Play() for WAV seek-fault test");
+                Sleep(100);
+                CHECK(player.Pause().IsOk(), "Pause() before WAV seek fault");
+                const uint32_t posBefore = player.GetPosition();
+
+                PlayerIoHooks hooks{};
+                hooks.seek = FailFirstSeekHook;
+                gSeekHookCalls = 0;
+                SetPlayerIoHooksForTest(&hooks);
+                const auto failedSeek = player.Seek(200000);
+                SetPlayerIoHooksForTest(nullptr);
+                CHECK(failedSeek.IsErr(), "WAV Seek reports a failed seek");
+                CHECK(player.GetPosition() == posBefore,
+                      "Failed WAV seek leaves the position unchanged");
+                CHECK(player.GetState() == PlaybackState::Paused,
+                      "Recoverable WAV seek failure stays Paused");
+
+                hooks.seek = FailEverySeekHook;
+                SetPlayerIoHooksForTest(&hooks);
+                const auto unrestorableSeek = player.Seek(300000);
+                SetPlayerIoHooksForTest(nullptr);
+                CHECK(unrestorableSeek.IsErr(),
+                      "Unrestorable WAV seek reports failure");
+                CHECK(player.GetPosition() == posBefore,
+                      "Unrestorable WAV seek keeps the old position");
+                CHECK(player.GetState() == PlaybackState::Stopped,
+                      "Unrestorable WAV seek ends the stream");
+                CHECK(player.GetStopReason() == StopReason::SourceError,
+                      "Unrestorable WAV seek records SourceError");
+                CHECK(!player.GetLastStreamError().empty(),
+                      "Unrestorable WAV seek records a diagnosable error");
+
+                (void)player.Stop();
+            }
+
+            CleanupTempWav(wavPath);
+        }
+    }
+
+    // WAV read: a render-thread read failure must stop the stream with a
+    // source error, not spin or report a clean end.
+    {
+        std::wstring wavPath = CreateTempWav(
+            L"\\kessoku_test_player37_", 44100, 16, 2, 441000);
+        CHECK(!wavPath.empty(), "Create temp WAV for read-fault test");
+        if (!wavPath.empty()) {
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
+            if (result.IsErr() &&
+                IsEnvironmentSkipCode(result.GetError().code)) {
+                ReportSkip("SKIP: WAV read-fault test "
+                           "(no compatible exclusive-mode audio device)\n");
+            } else {
+                CHECK(result.IsOk(), "Player::Create for WAV read-fault test");
+            }
+
+            if (result.IsOk()) {
+                auto player = std::move(result.Value());
+                CHECK(player.Play().IsOk(), "Play() for WAV read-fault test");
+                Sleep(100);
+
+                PlayerIoHooks hooks{};
+                hooks.read = FailEveryReadHook;
+                SetPlayerIoHooksForTest(&hooks);
+                bool stopped = false;
+                for (int i = 0; i < 100; ++i) {
+                    if (player.GetState() == PlaybackState::Stopped) {
+                        stopped = true;
+                        break;
+                    }
+                    Sleep(50);
+                }
+                SetPlayerIoHooksForTest(nullptr);
+                CHECK(stopped, "WAV read failure ends playback");
+                CHECK(player.GetStopReason() == StopReason::SourceError,
+                      "WAV read failure records SourceError");
+                CHECK(!player.GetLastStreamError().empty(),
+                      "WAV read failure records a diagnosable error");
+
+                (void)player.Stop();
+            }
+
+            CleanupTempWav(wavPath);
+        }
+    }
+
+    // Clean end: only a natural end-of-stream may report CleanEndOfStream.
+    {
+        std::wstring wavPath = CreateTempWav(
+            L"\\kessoku_test_player38_", 44100, 16, 2, 100);
+        CHECK(!wavPath.empty(), "Create temp WAV for clean-end test");
+        if (!wavPath.empty()) {
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
+            if (result.IsErr() &&
+                IsEnvironmentSkipCode(result.GetError().code)) {
+                ReportSkip("SKIP: WAV clean-end reason test "
+                           "(no compatible exclusive-mode audio device)\n");
+            } else {
+                CHECK(result.IsOk(), "Player::Create for clean-end test");
+            }
+
+            if (result.IsOk()) {
+                auto player = std::move(result.Value());
+                CHECK(player.Play().IsOk(), "Play() for clean-end test");
+                bool stopped = false;
+                for (int i = 0; i < 100; ++i) {
+                    if (player.GetState() == PlaybackState::Stopped) {
+                        stopped = true;
+                        break;
+                    }
+                    Sleep(50);
+                }
+                CHECK(stopped, "Short WAV reaches Stopped");
+                CHECK(player.GetStopReason() == StopReason::CleanEndOfStream,
+                      "Natural end records CleanEndOfStream");
+                CHECK(player.GetLastStreamError().empty(),
+                      "Clean end has no stream error");
+
+                (void)player.Stop();
+            }
+
+            CleanupTempWav(wavPath);
+        }
+    }
+
+    // Finish-tail stop failure: a failed IAudioClient::Stop during the
+    // end-of-stream drain must not be reported as a clean finish.
+    {
+        std::wstring wavPath = CreateTempWav(
+            L"\\kessoku_test_player39_", 44100, 16, 2, 100);
+        CHECK(!wavPath.empty(), "Create temp WAV for stop-fault test");
+        if (!wavPath.empty()) {
+            auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
+            if (result.IsErr() &&
+                IsEnvironmentSkipCode(result.GetError().code)) {
+                ReportSkip("SKIP: finish stop-fault test "
+                           "(no compatible exclusive-mode audio device)\n");
+            } else {
+                CHECK(result.IsOk(), "Player::Create for stop-fault test");
+            }
+
+            if (result.IsOk()) {
+                auto player = std::move(result.Value());
+                PlayerIoHooks hooks{};
+                hooks.stopAudioClient = FailStopAudioClientHook;
+                SetPlayerIoHooksForTest(&hooks);
+                CHECK(player.Play().IsOk(), "Play() for stop-fault test");
+                bool stopped = false;
+                for (int i = 0; i < 100; ++i) {
+                    if (player.GetState() == PlaybackState::Stopped) {
+                        stopped = true;
+                        break;
+                    }
+                    Sleep(50);
+                }
+                SetPlayerIoHooksForTest(nullptr);
+                CHECK(stopped, "Stop-fault WAV reaches Stopped");
+                CHECK(player.GetStopReason() == StopReason::SourceError,
+                      "Failed finish Stop records SourceError");
+                CHECK(!player.GetLastStreamError().empty(),
+                      "Failed finish Stop records a diagnosable error");
+
+                (void)player.Stop();
+            }
+
+            CleanupTempWav(wavPath);
+        }
+    }
+}
+
 // Device-free validation: Player::Create must reject malformed or
 // unsupported input before touching audio hardware, so these cases behave
 // identically on a machine with no output device.
@@ -1451,8 +1683,8 @@ void RunInvalidInputTests() {
     CHECK(CreateTestFlac(unknownLengthFlac, 44100, 16, 2, 0),
           "write FLAC with unknown total samples");
     expectCreateError(unknownLengthFlac,
-                      kessoku::core::ErrorCode::AudioInitFailed,
-                      "Player::Create rejects a FLAC with no sample count");
+                      kessoku::core::ErrorCode::FormatNotSupported,
+                      "Player::Create rejects unknown-length FLAC explicitly");
     DeleteFileW(unknownLengthFlac.c_str());
 
     // A corrupt STREAMINFO can claim more 36-bit samples than the uint32_t
@@ -1463,7 +1695,7 @@ void RunInvalidInputTests() {
     CHECK(PatchFlacTotalSamples(overflowFlac, 0xFFFFFFFFFULL),
           "patch FLAC total samples above uint32_t");
     expectCreateError(overflowFlac,
-                      kessoku::core::ErrorCode::AudioInitFailed,
+                      kessoku::core::ErrorCode::FormatNotSupported,
                       "Player::Create rejects FLAC total samples above 32 bits");
     DeleteFileW(overflowFlac.c_str());
 
@@ -1870,18 +2102,9 @@ int main() {
     }
 
     // --- Test 6: Device loss state transition ---
-    // GAP (explicit, per test-fidelity constraints): there is currently no
-    // way to drive Player into PlaybackState::DeviceLost deterministically.
-    // HandleDeviceLost() is private, Player exposes no test hook, friend, or
-    // HRESULT-injection seam, and the only production triggers are real device
-    // invalidation (AUDCLNT_E_DEVICE_INVALIDATED / SERVICE_NOT_RUNNING on the
-    // render thread) — i.e. real hardware manipulation. The previous
-    // enum-distinctness CHECKs were true by construction for a plain enum
-    // class regardless of anything Player does at runtime, so they have been
-    // removed rather than left in place uncommented. Deterministic coverage of
-    // the DeviceLost transition needs a production-code seam (e.g. a
-    // test-only entry point that invokes the device-gone path); adding one is
-    // out of scope here — this is reported as a named gap instead.
+    // Deterministic seam: inject AUDCLNT_E_DEVICE_INVALIDATED from
+    // IAudioRenderClient::GetBuffer on the render thread, which is the same
+    // code path real endpoint invalidation takes. No hardware manipulation.
     {
         std::wstring wavPath = CreateTempWav(
             L"\\kessoku_test_player6_", 44100, 16, 2, 44100);
@@ -1900,10 +2123,31 @@ int main() {
             if (result.IsOk()) {
                 auto player = std::move(result.Value());
 
-                ReportSkip("SKIP: device-loss coverage (no seam to drive Player "
-                       "into DeviceLost without real hardware manipulation)\n");
+                kessoku::audio::detail::PlayerIoHooks hooks{};
+                hooks.getBuffer = DeviceInvalidatedGetBufferHook;
+                kessoku::audio::detail::SetPlayerIoHooksForTest(&hooks);
+                CHECK(player.Play().IsOk(),
+                      "Play() for device loss test");
+                bool lost = false;
+                for (int i = 0; i < 100; ++i) {
+                    if (player.GetState() ==
+                        kessoku::audio::PlaybackState::DeviceLost) {
+                        lost = true;
+                        break;
+                    }
+                    Sleep(50);
+                }
+                kessoku::audio::detail::SetPlayerIoHooksForTest(nullptr);
+                CHECK(lost, "Device invalidation reaches DeviceLost state");
+                CHECK(player.GetStopReason() ==
+                          kessoku::audio::StopReason::DeviceLost,
+                      "Device invalidation records DeviceLost stop reason");
 
-                (void)player.Stop();
+                CHECK(player.Stop().IsOk(),
+                      "Stop() after device loss cleans up");
+                CHECK(player.GetStopReason() ==
+                          kessoku::audio::StopReason::DeviceLost,
+                      "Stop() preserves the DeviceLost stop reason");
             }
 
             CleanupTempWav(wavPath);
@@ -2978,6 +3222,10 @@ int main() {
 
     // --- Test 35: a FLAC truncated after Create() reports the open failure ---
     RunFlacTruncatedBeforePlayTest();
+
+    // --- Tests 36-38: deterministic WAV seek/read fault injection and the
+    // --- clean-end stop reason ---
+    RunPlayerIoFailureTests();
 
     std::wprintf(L"\n=== Results: %d failures ===\n", gFailures);
     return SuiteExitCode(gFailures);

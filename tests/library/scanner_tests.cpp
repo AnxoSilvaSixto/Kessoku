@@ -5,7 +5,10 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <cstddef>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -634,6 +637,123 @@ int main() {
         }
 
         RemoveTempDir(root);
+    }
+    printf("\n");
+
+    // ================================================================
+    // Test 13: Cooperative cancellation stops the walk and reports it.
+    // ================================================================
+    {
+        std::wstring root = CreateTempDir(L"\\kessoku_scan_test13");
+        if (root.empty()) {
+            fprintf(stderr, "FATAL: Could not create test13 root\n");
+            return 1;
+        }
+        CreateFileInDir(root, L"one.flac");
+        CreateFileInDir(root, L"two.flac");
+        CreateFileInDir(root, L"three.flac");
+
+        auto result = kessoku::core::LibraryRoot::Create(root);
+        if (!result.IsOk()) {
+            fprintf(stderr, "FATAL: LibraryRoot::Create failed: %s\n",
+                    result.GetError().message.data());
+            return 1;
+        }
+
+        std::atomic<bool> cancelBefore{true};
+        kessoku::library::ScanOptions beforeOptions;
+        beforeOptions.cancel = &cancelBefore;
+        auto before = kessoku::library::Scan(result.Value(), beforeOptions);
+        CHECK(before.cancelled, "pre-cancelled scan reports cancelled");
+        CHECK(before.files.empty(), "pre-cancelled scan finds no files");
+        CHECK(before.fatalError.empty(),
+              "pre-cancelled scan is not a fatal error");
+
+        std::atomic<bool> cancelDuring{false};
+        kessoku::library::ScanOptions duringOptions;
+        duringOptions.cancel = &cancelDuring;
+        std::size_t progressCalls = 0;
+        duringOptions.onProgress = [&](std::size_t filesFound, std::size_t) {
+            ++progressCalls;
+            if (filesFound >= 1) {
+                cancelDuring.store(true);
+            }
+        };
+        auto during = kessoku::library::Scan(result.Value(), duringOptions);
+        CHECK(during.cancelled, "mid-scan cancellation reports cancelled");
+        CHECK(during.files.size() == 1,
+              "mid-scan cancellation stops after the first found file");
+        CHECK(progressCalls >= 1,
+              "scan progress callback was invoked before cancellation");
+
+        RemoveTempDir(root);
+    }
+    printf("\n");
+
+    // ================================================================
+    // Test 14: A missing root reports a fatal scan error and an issue kind,
+    // so the UI can distinguish an unreadable folder from an empty one.
+    // ================================================================
+    {
+        std::wstring root = CreateTempDir(L"\\kessoku_scan_test14");
+        if (root.empty()) {
+            fprintf(stderr, "FATAL: Could not create test14 root\n");
+            return 1;
+        }
+        auto result = kessoku::core::LibraryRoot::Create(root);
+        if (!result.IsOk()) {
+            fprintf(stderr, "FATAL: LibraryRoot::Create failed: %s\n",
+                    result.GetError().message.data());
+            return 1;
+        }
+        RemoveTempDir(root);
+
+        auto scanResult = kessoku::library::Scan(result.Value());
+        CHECK(!scanResult.fatalError.empty(),
+              "missing root produces a fatal scan error");
+        CHECK(!scanResult.skipped.empty() &&
+                  scanResult.skipped.front().kind ==
+                      kessoku::library::ScanIssueKind::DirectoryUnreadable,
+              "missing root produces a typed directory issue");
+    }
+    printf("\n");
+
+    // ================================================================
+    // Test 15: Scan issue formatting is pure, capped, and includes kind,
+    // UTF-8 path, reason, and remaining count.
+    // ================================================================
+    {
+        CHECK(std::string_view(
+                  kessoku::library::DescribeScanIssueKind(
+                      kessoku::library::ScanIssueKind::ReparsePoint)) ==
+                  "Reparse point",
+              "issue kind has a stable label");
+
+        std::vector<kessoku::library::SkippedEntry> issues{
+            {std::filesystem::path(L"C:\\Music\\bad.flac"),
+             "unsupported bit depth",
+             kessoku::library::ScanIssueKind::UnsupportedFormat},
+            {std::filesystem::path(L"C:\\Music\\link"),
+             "reparse point (not followed)",
+             kessoku::library::ScanIssueKind::ReparsePoint},
+        };
+        const std::string capped =
+            kessoku::library::FormatScanIssues(issues, 1);
+        CHECK(capped.find("[Unsupported format]") != std::string::npos,
+              "formatted details include the issue kind");
+        CHECK(capped.find("bad.flac") != std::string::npos,
+              "formatted details include the path");
+        CHECK(capped.find("unsupported bit depth") != std::string::npos,
+              "formatted details include the reason");
+        CHECK(capped.find("... and 1 more issue(s)") != std::string::npos,
+              "formatted details report issues beyond the cap");
+        CHECK(capped.find("link") == std::string::npos,
+              "formatted details omit entries beyond the cap");
+
+        const std::string none =
+            kessoku::library::FormatScanIssues({}, 30);
+        CHECK(none == "No scan issues.",
+              "empty issue list formats as an explicit no-issues line");
     }
     printf("\n");
 

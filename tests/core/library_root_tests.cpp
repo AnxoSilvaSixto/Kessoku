@@ -6,11 +6,14 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -486,13 +489,12 @@ int main() {
     CHECK(!libRoot.Contains(root + L"\\nested\\..\\..\\escape.flac"),
           "dot-dot traversal that escapes root is rejected");
 
-    // (t) Extended-length syntax for a path inside the root resolves to the
-    // same canonical path. Normalize first: the temp helper may leave a
-    // doubled separator, which the literal \\?\ form would not collapse.
+    // (t) Extended-length syntax is not a normal drive path. It is rejected
+    // lexically before CreateFileW can open an extended/device namespace.
     const std::wstring canonicalRootFile =
         std::filesystem::weakly_canonical(rootFile).wstring();
-    CHECK(libRoot.Contains(L"\\\\?\\" + canonicalRootFile),
-          "extended-length path inside root is accepted");
+    CHECK(!libRoot.Contains(L"\\\\?\\" + canonicalRootFile),
+          "extended-length path is rejected by the lexical prefilter");
 
     // (u) Unicode names must not confuse the case-insensitive prefix check.
     std::wstring unicodeDir = root + L"\\m\u00FAsica";
@@ -562,23 +564,17 @@ int main() {
     CHECK(libRoot.Contains(root + L"\\"),
           "root with trailing separator is accepted");
 
-    // (aa) An extended-length local path names the same directory, so
-    // Create() must accept it and normalize the stored root back to the DOS
-    // form rather than keeping the \\?\ prefix. Extended paths do not
-    // normalize separators, so collapse the temp helper's doubled separator
-    // first.
+    // (aa) An extended-length local path is not a normal drive path. The
+    // admission policy rejects the namespace before opening it; callers use
+    // the drive-letter form the folder picker returns.
     const std::wstring canonicalRoot =
         std::filesystem::weakly_canonical(root).wstring();
     auto extendedResult =
         kessoku::core::LibraryRoot::Create(L"\\\\?\\" + canonicalRoot);
-    CHECK(extendedResult.IsOk(),
-          "Create() accepts an extended-length local path");
-    if (extendedResult.IsOk()) {
-        CHECK(extendedResult.Value().path().rfind(L"\\\\?\\", 0) != 0,
-              "extended-length prefix is stripped from the root");
-        CHECK(extendedResult.Value().Contains(rootFile),
-              "extended-length root contains the original file");
-    }
+    CHECK(extendedResult.IsErr() &&
+              extendedResult.GetError().code ==
+                  kessoku::core::ErrorCode::InvalidPath,
+          "Create() rejects an extended-length local path");
 
     // (ab) Extended UNC shares are network paths and must be rejected without
     // attempting a connection.
@@ -589,7 +585,153 @@ int main() {
                   kessoku::core::ErrorCode::InvalidPath,
           "Create() with an extended UNC share returns InvalidPath");
 
-    // (ac) Result<T> must survive a throwing payload constructor: its
+    // (ad) Namespace classification is lexical and table-driven, so every
+    // device/namespace spelling the admission policy must refuse is covered
+    // without needing the object to exist.
+    {
+        struct NamespaceCase {
+            std::wstring_view path;
+            kessoku::core::PathNamespace expected;
+            const char* desc;
+        };
+        const NamespaceCase cases[] = {
+            {L"C:\\music", kessoku::core::PathNamespace::DriveAbsolute,
+             "drive path"},
+            {L"c:/music", kessoku::core::PathNamespace::DriveAbsolute,
+             "forward-slash drive path"},
+            {L"\\\\server\\share", kessoku::core::PathNamespace::Unc,
+             "UNC path"},
+            {L"//server/share", kessoku::core::PathNamespace::Unc,
+             "forward-slash UNC path"},
+            {L"\\\\?\\UNC\\server\\share", kessoku::core::PathNamespace::Unc,
+             "extended UNC path"},
+            {L"\\??\\UNC\\server\\share", kessoku::core::PathNamespace::Unc,
+             "NT UNC path"},
+            {L"\\\\?\\C:\\music", kessoku::core::PathNamespace::Extended,
+             "extended drive path"},
+            {L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1",
+             kessoku::core::PathNamespace::Extended, "GLOBALROOT path"},
+            {L"\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\music",
+             kessoku::core::PathNamespace::Extended, "volume GUID path"},
+            {L"\\\\.\\C:\\music", kessoku::core::PathNamespace::Device,
+             "device path"},
+            {L"\\??\\C:\\music", kessoku::core::PathNamespace::Device,
+             "NT device path"},
+            {L"C:music", kessoku::core::PathNamespace::Relative,
+             "drive-relative path"},
+            {L"\\music", kessoku::core::PathNamespace::Relative,
+             "rooted path without a drive"},
+            {L"music", kessoku::core::PathNamespace::Relative,
+             "relative path"},
+            {L"", kessoku::core::PathNamespace::Relative, "empty path"},
+            {L"C:\\music\\file:stream", kessoku::core::PathNamespace::Relative,
+             "alternate data stream"},
+        };
+        for (const auto& c : cases) {
+            CHECK(kessoku::core::ClassifyPathNamespace(c.path) == c.expected,
+                  c.desc);
+        }
+
+        const wchar_t embeddedNul[] = L"C:\\music\0hidden";
+        CHECK(kessoku::core::ClassifyPathNamespace(
+                  std::wstring_view(embeddedNul, 15)) ==
+                  kessoku::core::PathNamespace::Relative,
+              "embedded NUL is rejected");
+    }
+
+    // (ae) Device and extended namespaces are rejected before CreateFileW.
+    {
+        auto globalRootResult = kessoku::core::LibraryRoot::Create(
+            L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1");
+        CHECK(globalRootResult.IsErr() &&
+                  globalRootResult.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Create() rejects a GLOBALROOT path");
+
+        auto deviceResult =
+            kessoku::core::LibraryRoot::Create(L"\\\\.\\C:\\");
+        CHECK(deviceResult.IsErr() &&
+                  deviceResult.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Create() rejects a device namespace path");
+
+        auto ntDeviceResult =
+            kessoku::core::LibraryRoot::Create(L"\\??\\C:\\");
+        CHECK(ntDeviceResult.IsErr() &&
+                  ntDeviceResult.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Create() rejects an NT device namespace path");
+
+        auto adsResult =
+            kessoku::core::LibraryRoot::Create(rootFile + L":stream");
+        CHECK(adsResult.IsErr() &&
+                  adsResult.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Create() rejects an alternate data stream spelling");
+    }
+
+    // (af) The drive-type lookup is injected for tests: a mapped-remote or
+    // unsupported drive is rejected before any open, and a local drive still
+    // reaches the open and reports the path as missing.
+    {
+        const auto remoteLookup = [](std::wstring_view) -> std::uint32_t {
+            return DRIVE_REMOTE;
+        };
+        auto remoteResult = kessoku::core::LibraryRoot::Create(
+            L"Q:\\kessoku_nonexistent_root_9f3c", remoteLookup);
+        CHECK(remoteResult.IsErr() &&
+                  remoteResult.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Create() rejects a mapped-remote drive before opening");
+
+        const auto cdromLookup = [](std::wstring_view) -> std::uint32_t {
+            return DRIVE_CDROM;
+        };
+        auto cdromResult = kessoku::core::LibraryRoot::Create(
+            L"Q:\\kessoku_nonexistent_root_9f3c", cdromLookup);
+        CHECK(cdromResult.IsErr() &&
+                  cdromResult.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Create() rejects an unsupported drive type before opening");
+
+        const auto fixedLookup = [](std::wstring_view) -> std::uint32_t {
+            return DRIVE_FIXED;
+        };
+        auto missingResult = kessoku::core::LibraryRoot::Create(
+            L"Q:\\kessoku_nonexistent_root_9f3c", fixedLookup);
+        CHECK(missingResult.IsErr() &&
+                  missingResult.GetError().code ==
+                      kessoku::core::ErrorCode::NotFound,
+              "a local drive passes the drive-type gate and reaches the open");
+    }
+
+    // (ag) OpenContained refuses the same pre-open namespaces and alternate
+    // data streams with InvalidPath, rather than opening a device object.
+    {
+        auto deviceHandle = kessoku::core::FileHandle::OpenContained(
+            libRoot, L"\\\\.\\C:\\");
+        CHECK(deviceHandle.IsErr() &&
+                  deviceHandle.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "OpenContained rejects a device namespace path");
+
+        auto extendedHandle = kessoku::core::FileHandle::OpenContained(
+            libRoot,
+            L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1");
+        CHECK(extendedHandle.IsErr() &&
+                  extendedHandle.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "OpenContained rejects a GLOBALROOT path");
+
+        auto adsHandle = kessoku::core::FileHandle::OpenContained(
+            libRoot, rootFile + L":stream");
+        CHECK(adsHandle.IsErr() &&
+                  adsHandle.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "OpenContained rejects an alternate data stream spelling");
+    }
+
+    // (ah) Result<T> must survive a throwing payload constructor: its
     // destructor may only destroy storage that was actually constructed. A
     // bogus Error destruction here would read uninitialized string state and
     // crash under ASan.
@@ -602,6 +744,20 @@ int main() {
                 }
             }
         };
+        static_assert(
+            !std::is_nothrow_move_constructible_v<
+                kessoku::core::Result<ThrowingPayload>>,
+            "Result must not declare its move noexcept when T's move can throw");
+        static_assert(
+            std::is_nothrow_move_constructible_v<kessoku::core::Result<int>>,
+            "Result move stays noexcept for nothrow-movable payloads");
+        static_assert(
+            std::is_nothrow_move_assignable_v<kessoku::core::Result<int>>,
+            "Result move assignment stays noexcept for nothrow payloads");
+        static_assert(
+            std::is_nothrow_move_constructible_v<kessoku::core::Status>,
+            "Status move stays noexcept");
+
         bool threw = false;
         try {
             (void)kessoku::core::Result<ThrowingPayload>::Ok(
@@ -611,6 +767,36 @@ int main() {
         }
         CHECK(threw,
               "Result::Ok propagates a throwing payload constructor");
+
+        gThrowOnPayloadMove = false;
+        auto movable =
+            kessoku::core::Result<ThrowingPayload>::Ok(ThrowingPayload{});
+        gThrowOnPayloadMove = true;
+        bool moveThrew = false;
+        try {
+            auto moved = std::move(movable);
+            (void)moved;
+        } catch (const std::runtime_error&) {
+            moveThrew = true;
+        }
+        gThrowOnPayloadMove = false;
+        CHECK(moveThrew,
+              "moving a Result propagates a throwing payload move");
+
+        // Variant-backed storage must switch alternatives correctly on move
+        // assignment too.
+        auto okValue = kessoku::core::Result<int>::Ok(7);
+        auto errValue = kessoku::core::Result<int>::Err(
+            kessoku::core::ErrorCode::InvalidPath, "bad path");
+        okValue = std::move(errValue);
+        CHECK(okValue.IsErr() &&
+                  okValue.GetError().code ==
+                      kessoku::core::ErrorCode::InvalidPath,
+              "Result move assignment replaces Ok with Err");
+        auto okAgain = kessoku::core::Result<int>::Ok(9);
+        okValue = std::move(okAgain);
+        CHECK(okValue.IsOk() && okValue.Value() == 9,
+              "Result move assignment replaces Err with Ok");
     }
 
     // --- Cleanup ---

@@ -1,6 +1,7 @@
 # Build output
 build/
 build-asan/
+build-gate/
 build-pgo/
 out/
 

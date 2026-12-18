@@ -34,6 +34,11 @@ are canonical, the versions are whatever the files say today.
 5. Git hygiene: `git status --short` must show only intended files;
    `git show --stat` on the commit must prove it. Stage exact paths
    (`git add <paths>`, never `git add -A`), commit, `git push` for diff review.
+6. For release claims, run `scripts\release-gate.ps1` on a clean checkout of a
+   capable reference host (clean Debug/Release/ASan builds, `KESSOKU_STRICT_TESTS=ON`
+   with zero `SKIP:` lines, manifest check, smoke test, no PGO runtime import).
+   A local run with skipped suites is not release evidence; document any
+   environment-limited checks that still need a reference host.
 
 ## Non-negotiables
 

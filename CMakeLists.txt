@@ -133,7 +133,17 @@ find_path(WTL_INCLUDE_DIR NAMES atlapp.h REQUIRED)
 
 add_subdirectory(src/library)
 
-add_executable(Kessoku WIN32 src/main.cpp)
+add_executable(Kessoku WIN32 src/main.cpp src/Kessoku.rc)
+
+# Embed the application manifest (PerMonitorV2 DPI awareness, Common
+# Controls v6, supportedOS, asInvoker) through the linker's manifest tool.
+# Keeping it as a manifest input rather than an RT_MANIFEST resource avoids a
+# duplicate resource: the Visual Studio generator already asks link.exe to
+# embed a manifest, and the tool merges this file into it.
+target_link_options(Kessoku PRIVATE
+    "/MANIFEST:EMBED"
+    "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/Kessoku.manifest"
+)
 
 target_include_directories(Kessoku PRIVATE
     ${WTL_INCLUDE_DIR}

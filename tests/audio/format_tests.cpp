@@ -1,5 +1,7 @@
 #include "kessoku/audio/flac_format.h"
+#include "kessoku/audio/format_policy.h"
 #include "kessoku/audio/wav_format.h"
+#include "kessoku/core/file_handle.h"
 #include "kessoku/library/metadata.h"
 
 #include "test_helpers.h"
@@ -208,8 +210,8 @@ bool WriteFlac(const std::wstring& path, uint32_t frames,
 
     std::vector<FLAC__int32> samples(frames, 0);
     const FLAC__int32* channels[1] = {samples.data()};
-    const bool ok =
-        FLAC__stream_encoder_process(encoder, channels, frames) != 0;
+    const bool ok = frames == 0 ||
+                    FLAC__stream_encoder_process(encoder, channels, frames) != 0;
     FLAC__stream_encoder_finish(encoder);
     FLAC__stream_encoder_delete(encoder);
     fclose(file);
@@ -523,8 +525,10 @@ void TestWavParsing(const std::wstring& dir) {
         const std::string error = ParseWav(extensiblePath, ignored);
         Check(!error.empty(),
               "WAVE_FORMAT_EXTENSIBLE is rejected without decoding it");
-        Check(error.find("non-PCM") != std::string::npos,
-              "extensible WAV error explains the unsupported format");
+        Check(error.find("EXTENSIBLE") != std::string::npos &&
+                  error.find("only plain PCM WAV is supported") !=
+                      std::string::npos,
+              "extensible WAV error names the unsupported format specifically");
     }
 
     const std::wstring noFmtPath = dir + L"\\no_fmt.wav";
@@ -719,6 +723,166 @@ void TestFlacParsing(const std::wstring& dir) {
                                                         ignored)
                    .empty(),
               "directory at a .flac path is rejected");
+    }
+}
+
+void TestFormatPolicy(const std::wstring& dir) {
+    using kessoku::audio::ExpectedFormatFromExtension;
+    using kessoku::audio::SourceFormat;
+    using kessoku::audio::SourceValidation;
+    using kessoku::audio::SourceValidationStatus;
+    using kessoku::audio::UnsupportedReason;
+    using kessoku::audio::ValidatePlayableSource;
+
+    const auto expectExt = [](std::wstring_view path, SourceFormat expected,
+                              const char* desc) {
+        Check(ExpectedFormatFromExtension(path) == expected, desc);
+    };
+    expectExt(L"music.wav", SourceFormat::Wav, ".wav is WAV");
+    expectExt(L"music.WAV", SourceFormat::Wav, ".WAV is WAV");
+    expectExt(L"music.flac", SourceFormat::Flac, ".flac is FLAC");
+    expectExt(L"music.FlAc", SourceFormat::Flac, ".FlAc is FLAC");
+    expectExt(L"C:\\dir.with.dot\\song.flac", SourceFormat::Flac,
+              "dots in directories are ignored");
+    expectExt(L"song.flac.wav", SourceFormat::Wav,
+              "only the final extension selects the format");
+    expectExt(L"song.wav.flac", SourceFormat::Flac,
+              "only the final extension selects FLAC");
+    expectExt(L"song", SourceFormat::Unknown, "missing extension is unknown");
+    expectExt(L".flac", SourceFormat::Unknown,
+              "a dotfile named .flac has no extension");
+    expectExt(L".wav", SourceFormat::Unknown,
+              "a dotfile named .wav has no extension");
+    expectExt(L"song.", SourceFormat::Unknown,
+              "a trailing dot is not a supported extension");
+    expectExt(L"song.mp3", SourceFormat::Unknown,
+              "an unknown extension is not defaulted to WAV");
+
+    const auto validate = [](const std::wstring& path, SourceFormat format) {
+        auto opened = kessoku::core::FileHandle::Open(path);
+        if (opened.IsErr()) {
+            SourceValidation failed;
+            failed.reason = "fixture open failed";
+            return failed;
+        }
+        return ValidatePlayableSource(opened.Value().get(), format);
+    };
+
+    const std::wstring validWav = dir + L"\\policy_valid.wav";
+    Check(WriteBytes(validWav, MakeWav()), "write policy WAV fixture");
+    {
+        const SourceValidation valid = validate(validWav, SourceFormat::Wav);
+        Check(valid.status == SourceValidationStatus::Ok,
+              "shared policy accepts valid plain PCM WAV");
+        Check(valid.source.format == SourceFormat::Wav &&
+                  valid.source.totalFrames == 4,
+              "shared policy reports the validated WAV frame count");
+    }
+
+    const std::wstring unknownExt = dir + L"\\policy_audio.bin";
+    Check(WriteBytes(unknownExt, MakeWav()),
+          "write valid WAV bytes with a .bin extension");
+    {
+        const SourceValidation rejected =
+            validate(unknownExt, ExpectedFormatFromExtension(L"policy_audio.bin"));
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported == UnsupportedReason::UnknownExtension,
+              "shared policy rejects an unknown extension explicitly");
+        Check(!rejected.reason.empty(), "unknown extension has a reason");
+    }
+
+    const std::wstring missingExt = dir + L"\\policy_audio";
+    Check(WriteBytes(missingExt, MakeWav()),
+          "write valid WAV bytes without an extension");
+    {
+        const SourceValidation rejected =
+            validate(missingExt, ExpectedFormatFromExtension(L"policy_audio"));
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported == UnsupportedReason::UnknownExtension,
+              "shared policy rejects a missing extension explicitly");
+    }
+
+    const std::wstring validFlac = dir + L"\\policy_valid.flac";
+    Check(WriteFlac(validFlac, 44100), "write policy FLAC fixture");
+    {
+        const SourceValidation valid =
+            validate(validFlac, SourceFormat::Flac);
+        Check(valid.status == SourceValidationStatus::Ok,
+              "shared policy accepts a valid known-length FLAC");
+        Check(valid.source.format == SourceFormat::Flac &&
+                  valid.source.totalFrames == 44100,
+              "shared policy reports validated FLAC frames");
+    }
+
+    const std::wstring extensible = dir + L"\\policy_extensible.wav";
+    Check(WriteBytes(extensible, MakeWav(0xFFFE, 2, 48000, 24)),
+          "write policy WAVE_FORMAT_EXTENSIBLE fixture");
+    {
+        const SourceValidation rejected =
+            validate(extensible, SourceFormat::Wav);
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported ==
+                      UnsupportedReason::WavExtensibleFormat,
+              "shared policy reports WAVE_FORMAT_EXTENSIBLE as unsupported");
+        Check(rejected.reason.find("EXTENSIBLE") != std::string::npos,
+              "extensible rejection reason names the format");
+    }
+
+    const std::wstring nonPcm = dir + L"\\policy_float.wav";
+    Check(WriteBytes(nonPcm, MakeWav(3, 2, 44100, 32)),
+          "write policy non-PCM WAV fixture");
+    {
+        const SourceValidation rejected =
+            validate(nonPcm, SourceFormat::Wav);
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported == UnsupportedReason::WavNonPcmFormat,
+              "shared policy reports non-PCM WAV as unsupported");
+    }
+
+    const std::wstring twelveBit = dir + L"\\policy_12bit.wav";
+    Check(WriteBytes(twelveBit, MakeWav(1, 2, 44100, 12)),
+          "write policy 12-bit WAV fixture");
+    {
+        const SourceValidation rejected =
+            validate(twelveBit, SourceFormat::Wav);
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported == UnsupportedReason::WavBitDepth,
+              "shared policy reports an unsupported WAV bit depth");
+    }
+
+    const std::wstring twentyBitFlac = dir + L"\\policy_20bit.flac";
+    Check(WriteFlac(twentyBitFlac, 4410, 20),
+          "write policy 20-bit FLAC fixture");
+    {
+        const SourceValidation rejected =
+            validate(twentyBitFlac, SourceFormat::Flac);
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported == UnsupportedReason::FlacBitDepth,
+              "shared policy reports an unsupported FLAC bit depth");
+    }
+
+    const std::wstring unknownLengthFlac = dir + L"\\policy_unknown_length.flac";
+    Check(WriteFlac(unknownLengthFlac, 0),
+          "write policy unknown-length FLAC fixture");
+    {
+        const SourceValidation rejected =
+            validate(unknownLengthFlac, SourceFormat::Flac);
+        Check(rejected.status == SourceValidationStatus::Unsupported &&
+                  rejected.unsupported == UnsupportedReason::FlacUnknownLength,
+              "shared policy reports unknown-length FLAC as unsupported");
+        Check(!rejected.reason.empty(),
+              "unknown-length FLAC has an explicit reason");
+    }
+
+    const std::wstring malformed = dir + L"\\policy_malformed.wav";
+    Check(WriteBytes(malformed, {'n', 'o', 't', ' ', 'a', ' ', 'w', 'a', 'v'}),
+          "write policy malformed WAV fixture");
+    {
+        const SourceValidation rejected =
+            validate(malformed, SourceFormat::Wav);
+        Check(rejected.status == SourceValidationStatus::Invalid,
+              "shared policy classifies malformed WAV as invalid, not unsupported");
+        Check(!rejected.reason.empty(), "malformed WAV has a reason");
     }
 }
 
@@ -1259,6 +1423,8 @@ int main() {
     TestWavParsing(dir.path());
     printf("\n");
     TestFlacParsing(dir.path());
+    printf("\n");
+    TestFormatPolicy(dir.path());
     printf("\n");
     TestMetadataMismatches(dir.path());
     printf("\n");

@@ -4,7 +4,6 @@
 
 #include <array>
 #include <cstddef>
-#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -88,58 +87,158 @@ bool StringStartsWithOrdinalIAscii(std::wstring_view haystack,
     return true;
 }
 
+// Win32 accepts both separators. Classification treats them as equivalent
+// without allocating a normalized copy of the path.
+wchar_t SeparatorAt(std::wstring_view path, size_t index) noexcept {
+    return path[index] == L'/' ? L'\\' : path[index];
+}
+
+// Case-insensitive ASCII prefix check with separator normalization. The
+// needle is written with backslashes.
+bool StartsWithSeparatorInsensitive(std::wstring_view haystack,
+                                    std::wstring_view needle) noexcept {
+    if (haystack.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < needle.size(); ++i) {
+        wchar_t h = SeparatorAt(haystack, i);
+        wchar_t n = needle[i];
+        if (h >= L'A' && h <= L'Z') h = static_cast<wchar_t>(h - L'A' + L'a');
+        if (n >= L'A' && n <= L'Z') n = static_cast<wchar_t>(n - L'A' + L'a');
+        if (h != n) return false;
+    }
+    return true;
+}
+
+std::wstring DriveRootOf(std::wstring_view path) {
+    std::wstring root;
+    root.reserve(3);
+    root.push_back(path[0]);
+    root.push_back(L':');
+    root.push_back(L'\\');
+    return root;
+}
+
+std::uint32_t DefaultDriveTypeLookup(std::wstring_view driveRoot) {
+    const std::wstring nullTerminated(driveRoot);
+    return static_cast<std::uint32_t>(GetDriveTypeW(nullTerminated.c_str()));
+}
+
+enum class DriveKind {
+    Local,
+    Remote,
+    Unsupported
+};
+
+DriveKind ClassifyDrive(std::uint32_t driveType) noexcept {
+    switch (driveType) {
+        case DRIVE_FIXED:
+        case DRIVE_REMOVABLE:
+            return DriveKind::Local;
+        case DRIVE_REMOTE:
+            return DriveKind::Remote;
+        default:
+            return DriveKind::Unsupported;
+    }
+}
+
 } // namespace
+
+PathNamespace ClassifyPathNamespace(std::wstring_view path) noexcept {
+    if (path.empty() || path.find(L'\0') != std::wstring_view::npos) {
+        return PathNamespace::Relative;
+    }
+
+    if (SeparatorAt(path, 0) == L'\\') {
+        if (path.size() >= 2 && SeparatorAt(path, 1) == L'\\') {
+            if (path.size() >= 4 && path[2] == L'?' &&
+                SeparatorAt(path, 3) == L'\\') {
+                if (StartsWithSeparatorInsensitive(path, LR"(\\?\UNC\)")) {
+                    return PathNamespace::Unc;
+                }
+                return PathNamespace::Extended;
+            }
+            if (path.size() >= 4 && path[2] == L'.' &&
+                SeparatorAt(path, 3) == L'\\') {
+                return PathNamespace::Device;
+            }
+            return PathNamespace::Unc;
+        }
+
+        // \??\ is the NT object-manager namespace. Its UNC form is still a
+        // network path; every other form names a device object.
+        if (StartsWithSeparatorInsensitive(path, LR"(\??\)")) {
+            if (StartsWithSeparatorInsensitive(path, LR"(\??\UNC\)")) {
+                return PathNamespace::Unc;
+            }
+            return PathNamespace::Device;
+        }
+        return PathNamespace::Relative;
+    }
+
+    const wchar_t first = path[0];
+    const bool driveLetter =
+        (first >= L'A' && first <= L'Z') ||
+        (first >= L'a' && first <= L'z');
+    if (driveLetter && path.size() >= 3 && path[1] == L':' &&
+        SeparatorAt(path, 2) == L'\\') {
+        // A second colon would name an alternate data stream rather than a
+        // file or directory in the library.
+        for (size_t i = 3; i < path.size(); ++i) {
+            if (path[i] == L':') {
+                return PathNamespace::Relative;
+            }
+        }
+        return PathNamespace::DriveAbsolute;
+    }
+
+    return PathNamespace::Relative;
+}
 
 // Network shares are outside this app's local-only scope. UNC roots
 // (\\server\share) and their extended forms (\\?\UNC\server\share and
 // \??\UNC\server\share) must be rejected before they can be normalized into
-// a path the scanner would silently fail to walk. Windows accepts both
-// separators, so forward-slash spellings are normalized first; otherwise
-// //server/share would reach CreateFileW and perform network I/O before the
-// post-resolution check.
-bool IsNetworkPath(std::wstring_view path) {
-    std::wstring normalized(path);
-    for (wchar_t& c : normalized) {
-        if (c == L'/') {
-            c = L'\\';
-        }
-    }
-    const std::wstring_view p(normalized);
-
-    if (StringStartsWithOrdinalIAscii(p, LR"(\\?\UNC\)") ||
-        StringStartsWithOrdinalIAscii(p, LR"(\??\UNC\)")) {
-        return true;
-    }
-
-    if (p.size() < 2 || p[0] != L'\\' || p[1] != L'\\') {
-        return false;
-    }
-
-    // \\?\C:\... and \\.\... are local extended-length or device paths,
-    // not shares.
-    if (p.size() >= 4 && (p[2] == L'?' || p[2] == L'.') &&
-        p[3] == L'\\') {
-        return false;
-    }
-
-    return true;
+// a path the scanner would silently fail to walk.
+bool IsNetworkPath(std::wstring_view path) noexcept {
+    return ClassifyPathNamespace(path) == PathNamespace::Unc;
 }
 
-Result<LibraryRoot> LibraryRoot::Create(std::wstring_view selectedPath) {
-    // The boundary must be anchored to an absolute location. A relative
-    // selection would make the root depend on the process working directory,
-    // which the app never exposes as a stable library location.
-    const std::filesystem::path selected{std::wstring(selectedPath)};
-    if (!selected.is_absolute()) {
-        return kessoku::core::Result<LibraryRoot>::Err(
-            ErrorCode::InvalidPath,
-            "Library path must be absolute");
+Result<LibraryRoot> LibraryRoot::Create(std::wstring_view selectedPath,
+                                        DriveTypeLookup driveTypeLookup) {
+    constexpr std::string_view kNetworkMessage =
+        "Library folder must be local; network shares are not supported";
+    constexpr std::string_view kUnsupportedNamespaceMessage =
+        "Library folder must be a normal local drive path";
+
+    switch (ClassifyPathNamespace(selectedPath)) {
+        case PathNamespace::Unc:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath, kNetworkMessage);
+        case PathNamespace::Extended:
+        case PathNamespace::Device:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath, kUnsupportedNamespaceMessage);
+        case PathNamespace::Relative:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath,
+                "Library path must be an absolute local drive path");
+        case PathNamespace::DriveAbsolute:
+            break;
     }
 
-    if (IsNetworkPath(selectedPath)) {
-        return kessoku::core::Result<LibraryRoot>::Err(
-            ErrorCode::InvalidPath,
-            "Library folder must be local; network shares are not supported");
+    const DriveTypeLookup lookup =
+        driveTypeLookup != nullptr ? driveTypeLookup : DefaultDriveTypeLookup;
+
+    switch (ClassifyDrive(lookup(DriveRootOf(selectedPath)))) {
+        case DriveKind::Remote:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath, kNetworkMessage);
+        case DriveKind::Unsupported:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath,
+                "Library folder is on an unsupported drive type");
+        case DriveKind::Local:
+            break;
     }
 
     bool isDirectory = false;
@@ -166,15 +265,33 @@ Result<LibraryRoot> LibraryRoot::Create(std::wstring_view selectedPath) {
     // A mapped network drive can normalize to the share's extended UNC path.
     if (IsNetworkPath(resolved)) {
         return kessoku::core::Result<LibraryRoot>::Err(
-            ErrorCode::InvalidPath,
-            "Library folder must be local; network shares are not supported");
+            ErrorCode::InvalidPath, kNetworkMessage);
     }
 
     // Strip the \\?\ prefix that GetFinalPathNameByHandleW returns
-    // with VOLUME_NAME_DOS.
+    // with VOLUME_NAME_DOS. The remaining form must still be a normal
+    // drive-letter path; \\?\GLOBALROOT and \\?\Volume{...} do not reduce to
+    // one and are rejected here.
     constexpr std::wstring_view kPrefix = LR"(\\?\)";
     if (StringStartsWithOrdinalIAscii(resolved, kPrefix)) {
         resolved.erase(0, kPrefix.size());
+    }
+
+    if (ClassifyPathNamespace(resolved) != PathNamespace::DriveAbsolute) {
+        return kessoku::core::Result<LibraryRoot>::Err(
+            ErrorCode::InvalidPath, kUnsupportedNamespaceMessage);
+    }
+
+    switch (ClassifyDrive(lookup(DriveRootOf(resolved)))) {
+        case DriveKind::Remote:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath, kNetworkMessage);
+        case DriveKind::Unsupported:
+            return kessoku::core::Result<LibraryRoot>::Err(
+                ErrorCode::InvalidPath,
+                "Library folder is on an unsupported drive type");
+        case DriveKind::Local:
+            break;
     }
 
     return kessoku::core::Result<LibraryRoot>::Ok(
@@ -182,6 +299,13 @@ Result<LibraryRoot> LibraryRoot::Create(std::wstring_view selectedPath) {
 }
 
 bool LibraryRoot::Contains(std::wstring_view candidate) const {
+    // Reject namespaces that name devices or shares before opening them for
+    // attribute resolution. The handle-bound check below remains the
+    // authority for normal drive paths.
+    if (ClassifyPathNamespace(candidate) != PathNamespace::DriveAbsolute) {
+        return false;
+    }
+
     std::wstring resolved = ResolveFinalPath(candidate);
 
     if (resolved.empty()) {

@@ -3,9 +3,14 @@
 #include "kessoku/core/library_root.h"
 #include "kessoku/core/result.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
-#include <cstdint>
+
+namespace TagLib {
+class ByteVector;
+}
 
 namespace kessoku::library {
 
@@ -29,5 +34,19 @@ core::Result<TrackMetadata> ReadTrackMetadataUnchecked(
 core::Result<TrackMetadata> ReadTrackMetadata(
     const core::LibraryRoot& root,
     const std::filesystem::path& filePath);
+
+namespace detail {
+
+// Test seam: runs a handle through the same HandleStream the metadata reader
+// uses and reports whether the stream latched an I/O/seek failure. Used to
+// verify non-seekable handles fail closed without a production hook.
+bool HandleStreamFailedForTest(void* handle);
+
+// Test seam: reads up to `length` bytes at `offset` through HandleStream,
+// exercising its read clamp and seek/failure latch.
+TagLib::ByteVector ReadHandleStreamBlockForTest(void* handle, size_t length,
+                                                uint64_t offset);
+
+} // namespace detail
 
 } // namespace kessoku::library

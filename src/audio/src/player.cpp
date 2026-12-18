@@ -1,5 +1,6 @@
 #include "kessoku/audio/player.h"
 #include "kessoku/audio/flac_format.h"
+#include "kessoku/audio/format_policy.h"
 #include "kessoku/audio/wav_format.h"
 
 #define NOMINMAX
@@ -11,15 +12,85 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
-#include <cwctype>
 #include <exception>
 #include <string>
 #include <vector>
 
 namespace {
+
+std::atomic<const kessoku::audio::detail::PlayerIoHooks*> gPlayerIoHooks{
+    nullptr};
+
+bool HookedSeek(void* handle, int64_t distance, uint32_t moveMethod) {
+    const auto* hooks = gPlayerIoHooks.load(std::memory_order_acquire);
+    if (hooks != nullptr && hooks->seek != nullptr) {
+        return hooks->seek(handle, distance, moveMethod);
+    }
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(distance);
+    return SetFilePointerEx(static_cast<HANDLE>(handle), position, nullptr,
+                            static_cast<DWORD>(moveMethod)) != FALSE;
+}
+
+bool HookedRead(void* handle, void* buffer, uint32_t bytes,
+                uint32_t* bytesRead) {
+    if (bytesRead != nullptr) {
+        *bytesRead = 0;
+    }
+    const auto* hooks = gPlayerIoHooks.load(std::memory_order_acquire);
+    if (hooks != nullptr && hooks->read != nullptr) {
+        return hooks->read(handle, buffer, bytes, bytesRead);
+    }
+    DWORD read = 0;
+    const BOOL ok = ReadFile(static_cast<HANDLE>(handle), buffer,
+                             static_cast<DWORD>(bytes), &read, nullptr);
+    if (bytesRead != nullptr) {
+        *bytesRead = static_cast<uint32_t>(read);
+    }
+    return ok != FALSE;
+}
+
+HRESULT HookedGetBuffer(IAudioRenderClient* renderClient, UINT32 frames,
+                        BYTE** data) {
+    const auto* hooks = gPlayerIoHooks.load(std::memory_order_acquire);
+    if (hooks != nullptr && hooks->getBuffer != nullptr) {
+        return static_cast<HRESULT>(
+            hooks->getBuffer(renderClient, frames,
+                             reinterpret_cast<void**>(data)));
+    }
+    return renderClient->GetBuffer(frames, data);
+}
+
+HRESULT HookedReleaseBuffer(IAudioRenderClient* renderClient, UINT32 frames,
+                            DWORD flags) {
+    const auto* hooks = gPlayerIoHooks.load(std::memory_order_acquire);
+    if (hooks != nullptr && hooks->releaseBuffer != nullptr) {
+        return static_cast<HRESULT>(hooks->releaseBuffer(
+            renderClient, frames, static_cast<uint32_t>(flags)));
+    }
+    return renderClient->ReleaseBuffer(frames, flags);
+}
+
+HRESULT HookedStopAudioClient(IAudioClient* audioClient) {
+    const auto* hooks = gPlayerIoHooks.load(std::memory_order_acquire);
+    if (hooks != nullptr && hooks->stopAudioClient != nullptr) {
+        return static_cast<HRESULT>(
+            hooks->stopAudioClient(audioClient));
+    }
+    return audioClient->Stop();
+}
+
+std::string FormatHResultText(HRESULT hr) {
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "0x%08lX",
+             static_cast<unsigned long>(hr));
+    return buffer;
+}
 
 kessoku::core::ErrorCode HResultToErrorCode(HRESULT hr) {
     switch (hr) {
@@ -164,22 +235,17 @@ WAVEFORMATEXTENSIBLE BuildWavExtensible(const kessoku::audio::WavFormat& fmt) {
     return wfx;
 }
 
-// Case-insensitive ".flac" extension check.
-// Takes a view because Create() receives one; the view may not be
-// NUL-terminated, so compare character by character.
-bool HasFlacExtension(std::wstring_view path) {
-    if (path.size() < 5) {
-        return false;
-    }
-    const wchar_t* ext = path.data() + path.size() - 5;
-    return ext[0] == L'.' && std::towlower(ext[1]) == L'f' &&
-           std::towlower(ext[2]) == L'l' && std::towlower(ext[3]) == L'a' &&
-           std::towlower(ext[4]) == L'c';
-}
-
 } // namespace
 
 namespace kessoku::audio {
+
+namespace detail {
+
+void SetPlayerIoHooksForTest(const PlayerIoHooks* hooks) noexcept {
+    gPlayerIoHooks.store(hooks, std::memory_order_release);
+}
+
+} // namespace detail
 
 void Player::AssertCallingThread() const noexcept {
     if (ownerThreadId_ == 0) {
@@ -201,8 +267,8 @@ core::Result<Player> Player::Create(const core::LibraryRoot& root,
 
 core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
                                         const core::LibraryRoot* root) {
-    const bool isFlac = HasFlacExtension(wavPath);
-    const char* formatKind = isFlac ? "FLAC" : "WAV";
+    const SourceFormat expectedFormat =
+        ExpectedFormatFromExtension(wavPath);
 
     // Bind the containment decision and every later read to one handle.
     // OpenContained resolves the final path from the handle it just opened
@@ -228,83 +294,35 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
     }
     core::FileHandle source = std::move(opened.Value());
 
-    WavFormat fileFormat{};
-    FlacFormat flacFormat{};
-    const SourceKind sourceKind =
-        isFlac ? SourceKind::Flac : SourceKind::Wav;
-    uint32_t totalFrames = 0;
-    uint64_t dataChunkOffset = 0;
-    uint64_t dataChunkSize = 0;
-
-    if (isFlac) {
-        std::string parseError = ParseFlacFormat(source.get(), flacFormat);
-        if (!parseError.empty()) {
-            return core::Result<Player>::Err(
-                core::ErrorCode::AudioInitFailed,
-                "FLAC format parse failed: " + parseError);
-        }
-        // Only bit depths with an exact PCM wire container are playable.
-        // Anything else would need bit-depth conversion, which the
-        // bit-perfect requirement forbids, so fail the same clean
-        // FormatNotSupported path device negotiation failures use.
-        if (flacFormat.bitsPerSample != 8 &&
-            flacFormat.bitsPerSample != 16 &&
-            flacFormat.bitsPerSample != 24 &&
-            flacFormat.bitsPerSample != 32) {
-            return core::Result<Player>::Err(
-                core::ErrorCode::FormatNotSupported,
-                "FLAC bit depth has no exact exclusive-mode PCM container");
-        }
-        if (flacFormat.channelCount == 0 || flacFormat.channelCount > 8) {
-            return core::Result<Player>::Err(
-                core::ErrorCode::FormatNotSupported,
-                "FLAC channel count not supported in exclusive mode");
-        }
-        if (flacFormat.totalSamples == 0 ||
-            flacFormat.totalSamples > UINT32_MAX) {
-            return core::Result<Player>::Err(
-                core::ErrorCode::AudioInitFailed,
-                "FLAC total sample count unknown or too large");
-        }
-        fileFormat.sampleRate = flacFormat.sampleRate;
-        fileFormat.bitsPerSample =
-            static_cast<uint16_t>(flacFormat.bitsPerSample);
-        fileFormat.channelCount =
-            static_cast<uint16_t>(flacFormat.channelCount);
-        fileFormat.blockAlign = static_cast<uint16_t>(
-            flacFormat.channelCount * (flacFormat.bitsPerSample / 8));
-        fileFormat.byteRate =
-            flacFormat.sampleRate * fileFormat.blockAlign;
-        totalFrames = static_cast<uint32_t>(flacFormat.totalSamples);
-    } else {
-        // One shared validator performs the whole WAV check: signature, PCM
-        // fmt fields, block alignment, data chunk presence, and the declared
-        // data range against the real file size. The library metadata reader
-        // calls the same function, so a file cannot be listed and then fail
-        // here for a structural reason the list did not check.
-        WavFileInfo wavInfo{};
-        std::string parseError;
-        const WavValidation validation =
-            ParseWavFile(source.get(), wavInfo, parseError);
-        if (validation != WavValidation::Ok) {
-            return core::Result<Player>::Err(
-                validation == WavValidation::Unsupported
-                    ? core::ErrorCode::FormatNotSupported
-                    : core::ErrorCode::AudioInitFailed,
-                "WAV format parse failed: " + parseError);
-        }
-        fileFormat = wavInfo.format;
-        dataChunkOffset = wavInfo.dataOffset;
-        dataChunkSize = wavInfo.dataSize;
-        const uint32_t wavBytesPerFrame =
-            fileFormat.channelCount * (fileFormat.bitsPerSample / 8);
-        totalFrames = static_cast<uint32_t>(
-            dataChunkSize / wavBytesPerFrame);
+    // Shared extension + content acceptance policy with the metadata reader.
+    // Unknown/missing extensions are rejected explicitly instead of being
+    // parsed as WAV; valid containers outside the exact exclusive-mode PCM
+    // subset keep their typed unsupported reason and map to
+    // FormatNotSupported, while malformed files map to AudioInitFailed.
+    const SourceValidation validation =
+        ValidatePlayableSource(source.get(), expectedFormat);
+    if (validation.status == SourceValidationStatus::Unsupported) {
+        return core::Result<Player>::Err(
+            core::ErrorCode::FormatNotSupported, validation.reason);
     }
+    if (validation.status != SourceValidationStatus::Ok) {
+        return core::Result<Player>::Err(
+            core::ErrorCode::AudioInitFailed, validation.reason);
+    }
+    const ValidatedSource& validated = validation.source;
+    const WavFormat fileFormat = validated.wavFormat;
+    const FlacFormat flacFormat = validated.flacFormat;
+    const SourceKind sourceKind = validated.format == SourceFormat::Flac
+                                      ? SourceKind::Flac
+                                      : SourceKind::Wav;
+    const char* formatKind = SourceFormatName(validated.format);
+    const uint32_t totalFrames = validated.totalFrames;
+    const uint64_t dataChunkOffset = validated.dataChunkOffset;
+    const uint64_t dataChunkSize = validated.dataChunkSize;
 
-    // Validate the decoded format before touching audio hardware. The WAV
-    // data-chunk range was already checked by ParseWavFile; FLAC sizes come
-    // from the stream header, which ParseFlacFormat validated above.
+    // Validate the decoded format before touching audio hardware. The shared
+    // policy above already checked the container, layout, bit depth, channel
+    // count, and data bounds through the same handle.
     uint32_t bytesPerFrame =
         fileFormat.channelCount * (fileFormat.bitsPerSample / 8);
 
@@ -430,8 +448,9 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
     }
 
     REFERENCE_TIME hnsMinPeriod = 0;
-    hr = pAudioClient->GetDevicePeriod(&hnsMinPeriod, nullptr);
-    if (FAILED(hr)) {
+    REFERENCE_TIME hnsDefaultPeriod = 0;
+    hr = pAudioClient->GetDevicePeriod(&hnsMinPeriod, &hnsDefaultPeriod);
+    if (FAILED(hr) || hnsMinPeriod <= 0 || hnsDefaultPeriod <= 0) {
         pAudioClient->Release();
         pDevice->Release();
         pEnumerator->Release();
@@ -440,6 +459,9 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
             core::ErrorCode::AudioInitFailed,
             "Could not get device period");
     }
+    // Cache the default period for the render thread's tail drain; the
+    // minimum period remains the buffer-duration request below.
+    const REFERENCE_TIME devicePeriod100ns = hnsDefaultPeriod;
 
     REFERENCE_TIME hnsBufferDuration = hnsMinPeriod;
 
@@ -608,6 +630,7 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
     player.ownsCom_ = ownsComInit;
     ownsComInit = false; // ownership transferred to the Player
     player.ownerThreadId_ = static_cast<uint32_t>(::GetCurrentThreadId());
+    player.devicePeriod100ns_ = static_cast<int64_t>(devicePeriod100ns);
 
     return core::Result<Player>::Ok(std::move(player));
 }
@@ -646,10 +669,11 @@ core::Status Player::Play() {
         filePosition_ = 0;
     }
 
-    // A new run starts with a clean error slate; the previous failure stays
-    // readable until this point so the UI can report it after the state
-    // reaches Stopped.
+    // A new run starts with a clean error/reason slate; the previous failure
+    // stays readable until this point so the UI can report it after the
+    // state reaches Stopped.
     SetLastStreamError({});
+    SetStopReason(StopReason::None);
 
     if (renderThread_.joinable()) {
         // Natural end-of-stream leaves a finished-but-joinable thread
@@ -711,7 +735,7 @@ core::Status Player::Pause() {
     state_ = PlaybackState::Paused;
 
     IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
-    pAc->Stop();
+    HookedStopAudioClient(pAc);
 
     // Wake a thread that was blocked in the Playing wait so it observes
     // Paused promptly. This is the control event, never the audio engine's
@@ -800,10 +824,13 @@ core::Status Player::Seek(uint32_t frameOffset) {
                 if (!flacReader_.Seek(currentFrame_)) {
                     // Neither the target nor the previous frame is
                     // reachable: the decoder is unusable. End the stream
-                    // rather than leave a Paused player that would resume
-                    // at an unknown position. Pause() already stopped the
-                    // client, and the render thread exits its poll on the
-                    // next state check; Stop() then joins it.
+                    // with an explicit source error rather than leave a
+                    // Paused player that would resume at an unknown
+                    // position. Pause() already stopped the client, and the
+                    // render thread exits its poll on the next state check;
+                    // Stop() then joins it.
+                    SetLastStreamError("FLAC seek failed; stream stopped");
+                    SetStopReason(StopReason::SourceError);
                     state_ = PlaybackState::Stopped;
                     return core::Result<void>::Err(
                         core::ErrorCode::AudioInitFailed,
@@ -843,14 +870,32 @@ core::Status Player::Seek(uint32_t frameOffset) {
     }
     {
         std::lock_guard<std::mutex> lock(positionMutex_);
-        currentFrame_ = frameOffset;
-        filePosition_ = static_cast<uint64_t>(frameOffset) * bytesPerFrame_;
+        const uint64_t targetFilePosition =
+            static_cast<uint64_t>(frameOffset) * bytesPerFrame_;
         if (hFile_) {
-            LARGE_INTEGER pos;
-            pos.QuadPart = static_cast<LONGLONG>(dataChunkOffset_ +
-                                                 filePosition_);
-            SetFilePointerEx(hFile_, pos, nullptr, FILE_BEGIN);
+            // Perform the reposition before publishing either position
+            // counter. A failed seek can leave the file pointer at an
+            // unspecified offset; restore the last known-good frame, or end
+            // the stream with a recorded source error if even that fails.
+            const int64_t targetAbsolute = static_cast<int64_t>(
+                dataChunkOffset_ + targetFilePosition);
+            if (!HookedSeek(hFile_, targetAbsolute, FILE_BEGIN)) {
+                const int64_t previousAbsolute = static_cast<int64_t>(
+                    dataChunkOffset_ + filePosition_);
+                if (!HookedSeek(hFile_, previousAbsolute, FILE_BEGIN)) {
+                    SetLastStreamError("WAV seek failed; stream stopped");
+                    SetStopReason(StopReason::SourceError);
+                    state_ = PlaybackState::Stopped;
+                    return core::Result<void>::Err(
+                        core::ErrorCode::AudioInitFailed,
+                        "WAV seek failed; stream stopped");
+                }
+                return core::Result<void>::Err(
+                    core::ErrorCode::AudioInitFailed, "WAV seek failed");
+            }
         }
+        currentFrame_ = frameOffset;
+        filePosition_ = targetFilePosition;
     }
     if (!wasPaused) {
         auto resumeStatus = Resume();
@@ -866,20 +911,29 @@ core::Status Player::Stop() {
     AssertCallingThread();
     if (state_.load() != PlaybackState::Stopped) {
         IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
-        pAc->Stop();
 
-        // Make the Stop intent visible to the render thread before joining.
-        // The thread tolerates an indefinite Paused wait (client stopped, no
-        // event), so without this it cannot tell "Stop() was called" from
-        // "intentional pause" and the join would hang. Preserve DeviceLost:
-        // a lost device already exited (or is exiting) the thread on its own.
-        // Signaling the control event wakes a thread blocked in either wait
-        // promptly instead of waiting out the full timeout. Cleanup below
-        // (releases, CoUninitialize) is unchanged.
-        const PlaybackState stopFrom = state_.load();
-        if (stopFrom == PlaybackState::Playing ||
-            stopFrom == PlaybackState::Paused) {
-            state_.store(PlaybackState::Stopped);
+        // Serialize the stop with any render iteration and its terminal
+        // state transition (Pause/FinishStreamLocked use this same lock), so
+        // an explicit Stop() cannot overwrite a clean-end or device-loss
+        // reason published by the render thread, and pAc->Stop() cannot land
+        // in the middle of a render pass. Join outside the lock: the render
+        // thread takes renderMutex_ on its way out.
+        {
+            std::lock_guard<std::mutex> renderLock(renderMutex_);
+            HookedStopAudioClient(pAc);
+
+            // Make the Stop intent visible to the render thread before
+            // joining. The thread tolerates an indefinite Paused wait
+            // (client stopped, no event), so without this it cannot tell
+            // "Stop() was called" from "intentional pause" and the join
+            // would hang. Preserve a terminal reason the render thread
+            // already published (CleanEndOfStream, DeviceLost, SourceError).
+            const PlaybackState stopFrom = state_.load();
+            if (stopFrom == PlaybackState::Playing ||
+                stopFrom == PlaybackState::Paused) {
+                SetStopReason(StopReason::StoppedByUser);
+                state_.store(PlaybackState::Stopped);
+            }
         }
         if (hWakeEvent_) {
             SetEvent(reinterpret_cast<HANDLE>(hWakeEvent_));
@@ -964,6 +1018,15 @@ void Player::SetLastStreamError(std::string message) {
     lastStreamError_ = std::move(message);
 }
 
+StopReason Player::GetStopReason() const {
+    AssertCallingThread();
+    return stopReason_.load();
+}
+
+void Player::SetStopReason(StopReason reason) {
+    stopReason_.store(reason);
+}
+
 uint32_t Player::GetPosition() const {
     AssertCallingThread();
     std::lock_guard<std::mutex> lock(positionMutex_);
@@ -993,6 +1056,7 @@ void Player::RenderThreadEntry() {
             SetLastStreamError(openError.empty()
                                    ? "Could not open FLAC stream"
                                    : openError);
+            SetStopReason(StopReason::SourceError);
             state_ = PlaybackState::Stopped;
             return;
         }
@@ -1000,6 +1064,7 @@ void Player::RenderThreadEntry() {
         const std::string openError = OpenWavFile();
         if (!openError.empty()) {
             SetLastStreamError(openError);
+            SetStopReason(StopReason::SourceError);
             state_ = PlaybackState::Stopped;
             return;
         }
@@ -1030,6 +1095,9 @@ void Player::RenderThreadEntry() {
                     state_.load() == PlaybackState::DeviceLost) {
                     HandleDeviceLost();
                 } else {
+                    SetLastStreamError("Could not start audio playback: " +
+                                       FormatHResultText(hr));
+                    SetStopReason(StopReason::SourceError);
                     state_ = PlaybackState::Stopped;
                 }
                 return;
@@ -1179,13 +1247,12 @@ std::string Player::OpenWavFile() {
     hFile_ = newFile;
     audioError_ = false;
 
-    // Seek to data chunk start + filePosition_
-    LARGE_INTEGER dataStart;
-    dataStart.QuadPart = static_cast<LONGLONG>(dataChunkOffset_);
-    LARGE_INTEGER filePos;
-    filePos.QuadPart = static_cast<LONGLONG>(filePosition_);
-    if (!SetFilePointerEx(hFile_, dataStart, nullptr, FILE_BEGIN) ||
-        !SetFilePointerEx(hFile_, filePos, nullptr, FILE_CURRENT)) {
+    // Seek to data chunk start + filePosition_. Both calls go through the
+    // test hook seam; production uses SetFilePointerEx directly.
+    if (!HookedSeek(hFile_, static_cast<int64_t>(dataChunkOffset_),
+                    FILE_BEGIN) ||
+        !HookedSeek(hFile_, static_cast<int64_t>(filePosition_),
+                    FILE_CURRENT)) {
         // Reading from an unspecified position would play the wrong audio;
         // report it instead of letting the render loop treat it as data.
         CloseHandle(hFile_);
@@ -1222,8 +1289,9 @@ uint32_t Player::ReadFrames(uint8_t* buffer, uint32_t maxFrames) {
     if (framesToRead == 0) return 0;
 
     const uint32_t bytesRequested = framesToRead * bytesPerFrame_;
-    DWORD bytesRead = 0;
-    if (!ReadFile(hFile_, buffer, bytesRequested, &bytesRead, nullptr)) {
+    uint32_t bytesRead = 0;
+    if (!HookedRead(hFile_, buffer, bytesRequested, &bytesRead) ||
+        bytesRead > bytesRequested) {
         audioError_ = true;
         return 0;
     }
@@ -1254,9 +1322,17 @@ bool Player::RenderIteration() {
         reinterpret_cast<IAudioRenderClient*>(pRenderClient_);
 
     BYTE* pData = nullptr;
-    HRESULT hr = pRC->GetBuffer(bufferFrameCount_, &pData);
+    HRESULT hr = HookedGetBuffer(pRC, bufferFrameCount_, &pData);
     if (FAILED(hr) || pData == nullptr) {
-        FinishStreamLocked(IsDeviceGone(hr));
+        const bool deviceGone = FAILED(hr) && IsDeviceGone(hr);
+        if (!deviceGone) {
+            SetLastStreamError(
+                FAILED(hr)
+                    ? "Could not get audio render buffer: " +
+                          FormatHResultText(hr)
+                    : "Could not get audio render buffer");
+        }
+        FinishStreamLocked(deviceGone, StopReason::SourceError);
         return false;
     }
 
@@ -1332,9 +1408,14 @@ bool Player::RenderIteration() {
     assert(numFramesWritten == bufferFrameCount_);
     assert(framesRead <= bufferFrameCount_);
 
-    hr = pRC->ReleaseBuffer(numFramesWritten, flags);
+    hr = HookedReleaseBuffer(pRC, numFramesWritten, flags);
     if (FAILED(hr)) {
-        FinishStreamLocked(IsDeviceGone(hr));
+        const bool deviceGone = IsDeviceGone(hr);
+        if (!deviceGone) {
+            SetLastStreamError("Could not release audio render buffer: " +
+                               FormatHResultText(hr));
+        }
+        FinishStreamLocked(deviceGone, StopReason::SourceError);
         return false;
     }
 
@@ -1345,15 +1426,17 @@ bool Player::RenderIteration() {
         // Otherwise a Pause() racing the end of the track could leave the
         // player Paused with no render thread and no way for Resume() to
         // restart the buffer-event stream.
-        FinishStreamLocked(false);
+        FinishStreamLocked(false, streamFailed ? StopReason::SourceError
+                                              : StopReason::CleanEndOfStream);
     }
     return more;
 }
 
-void Player::FinishStreamLocked(bool deviceGone) {
+void Player::FinishStreamLocked(bool deviceGone, StopReason reason) {
     if (deviceGone) {
         // Dead endpoint: do not call into it again, and keep DeviceLost
         // distinct from a clean end of stream.
+        SetStopReason(StopReason::DeviceLost);
         state_ = PlaybackState::DeviceLost;
         return;
     }
@@ -1361,17 +1444,60 @@ void Player::FinishStreamLocked(bool deviceGone) {
     // Let the last buffer play before stopping the client so the final
     // audio is not truncated. A concurrent Stop() also stores Stopped and
     // then joins this thread before releasing the client, so the calls
-    // below remain safe and Stop() itself is idempotent.
+    // below remain safe and Stop() itself is idempotent. The period was
+    // validated and cached at Create(); fall back to a checked query only
+    // if a Player somehow lacks it.
     IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
-    REFERENCE_TIME hnsPeriod = 0;
-    pAc->GetDevicePeriod(nullptr, &hnsPeriod);
-    Sleep(static_cast<DWORD>(hnsPeriod / 10000));
-    pAc->Stop();
+    int64_t period100ns = devicePeriod100ns_;
+    if (period100ns <= 0 && pAc != nullptr) {
+        REFERENCE_TIME queriedPeriod = 0;
+        const HRESULT periodHr =
+            pAc->GetDevicePeriod(nullptr, &queriedPeriod);
+        if (SUCCEEDED(periodHr) && queriedPeriod > 0) {
+            period100ns = static_cast<int64_t>(queriedPeriod);
+        }
+    }
+    if (period100ns <= 0) {
+        // Never pretend a clean end if the tail could not be drained; keep
+        // the failure diagnosable through the same error channel.
+        if (reason == StopReason::CleanEndOfStream) {
+            SetLastStreamError(
+                "Could not determine audio device period; tail drain "
+                "skipped");
+            reason = StopReason::SourceError;
+        }
+    } else {
+        const DWORD sleepMs =
+            static_cast<DWORD>(period100ns / 10000);
+        if (sleepMs > 0) {
+            Sleep(sleepMs);
+        }
+    }
 
+    HRESULT stopHr = E_FAIL;
+    if (pAc != nullptr) {
+        stopHr = HookedStopAudioClient(pAc);
+    }
+    if (pAc == nullptr || FAILED(stopHr)) {
+        if (pAc != nullptr && IsDeviceGone(stopHr)) {
+            SetStopReason(StopReason::DeviceLost);
+            state_ = PlaybackState::DeviceLost;
+            return;
+        }
+        SetLastStreamError(
+            pAc == nullptr
+                ? "Audio client unavailable while finishing stream"
+                : "Could not stop audio stream: " +
+                      FormatHResultText(stopHr));
+        reason = StopReason::SourceError;
+    }
+
+    SetStopReason(reason);
     state_ = PlaybackState::Stopped;
 }
 
 void Player::HandleDeviceLost() {
+    SetStopReason(StopReason::DeviceLost);
     state_ = PlaybackState::DeviceLost;
 }
 

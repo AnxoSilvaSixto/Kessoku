@@ -348,6 +348,19 @@ void TestHandleStreamReadClamp(std::wstring_view root) {
         kessoku::library::detail::ReadHandleStreamBlockForTest(
             opened.Value().get(), 64, fileSize - 10);
     Check(tail.size() == 10, "readBlock stops at EOF");
+
+    // Fail closed: a stream whose seek cannot succeed latches the failure
+    // flag and returns no bytes, rather than letting TagLib parse from an
+    // unspecified file position.
+    Check(kessoku::library::detail::HandleStreamFailedForTest(
+              reinterpret_cast<void*>(INVALID_HANDLE_VALUE)),
+          "HandleStream latches a failed seek");
+    Check(kessoku::library::detail::ReadHandleStreamBlockForTest(
+              reinterpret_cast<void*>(INVALID_HANDLE_VALUE), 16, 0)
+              .isEmpty(),
+          "HandleStream returns no data after a failed seek");
+    Check(kessoku::library::detail::HandleStreamFailedForTest(nullptr),
+          "HandleStream latches a null handle");
 }
 
 int main() {

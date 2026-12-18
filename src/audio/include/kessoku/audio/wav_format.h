@@ -14,17 +14,30 @@ struct WavFormat {
     uint16_t blockAlign;
 };
 
+// Specific reason ParseWavFile reports WavValidation::Unsupported, so the
+// shared format policy can distinguish unsupported formats from corrupt ones.
+enum class WavUnsupportedReason {
+    None,
+    NonPcmFormat,
+    ExtensibleFormat,
+    BitDepth,
+    ChannelCount,
+    BlockAlignment
+};
+
 struct WavFileInfo {
     WavFormat format;
     uint64_t dataOffset; // absolute offset of the first data byte
     uint64_t dataSize;   // declared size of the data chunk
+    WavUnsupportedReason unsupported = WavUnsupportedReason::None;
 };
 
 // Result of the full structural validation used before a WAV file is listed
 // or played. The split matters for error reporting: Malformed means the file
 // is not a usable PCM WAV container, Unsupported means it is a valid PCM WAV
 // whose layout has no exact exclusive-mode container (bit depth, channel
-// count or block alignment).
+// count or block alignment), or a PCM-family container variant this player
+// does not decode.
 enum class WavValidation {
     Ok,
     Malformed,

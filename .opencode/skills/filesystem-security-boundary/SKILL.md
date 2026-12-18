@@ -27,7 +27,7 @@ A containment check followed by a fresh open is still a check-then-open race: th
 3. Compare the resolved path against the canonical root (`LibraryRoot::ContainsResolvedPath`).
 4. Parse metadata and play from the same handle; duplicate it when a decoder needs its own handle. A duplicate is not an independent reader: it shares the kernel file object's file position with the original, so every read must seek absolutely (and seeks must be serialized) or the duplicate must come from `ReOpenFile`.
 
-Use `FileHandle::OpenContained(root, path)` for any operation whose path came from outside the already-open set. Do not replace it with `Contains()` plus a later path-based open. UNC spellings are rejected lexically before `CreateFileW`, so a network path never causes I/O.
+Use `FileHandle::OpenContained(root, path)` for any operation whose path came from outside the already-open set. Do not replace it with `Contains()` plus a later path-based open. Root admission and per-file opens reject UNC spellings, extended/device namespaces (`\\?\...`, `\\.\...`, `\??\...`), alternate-data-stream spellings, embedded NULs, mapped remote drives, and unsupported drive types lexically or via drive-type lookup before `CreateFileW`, so a network path never causes I/O. Only a normal local drive-letter root is admitted. The post-open final-path check on the same handle remains the authority.
 
 ## The one path-based exception: directory enumeration
 

@@ -82,14 +82,19 @@ Result<FileHandle> FileHandle::Open(std::wstring_view path) {
 
 Result<FileHandle> FileHandle::OpenContained(const LibraryRoot& root,
                                              std::wstring_view path) {
-    // Reject network spellings before CreateFileW. Opening \\server\share
-    // would perform network I/O (and could block) before the post-open
-    // containment check could refuse it. This is a lexical pre-filter only:
-    // the handle-bound check below stays authoritative, and it alone decides
-    // whether the opened file is inside the root.
-    if (IsNetworkPath(path)) {
-        return Result<FileHandle>::Err(ErrorCode::InvalidPath,
-                                       "Path is a network path");
+    // Reject network and device namespaces before CreateFileW. Opening
+    // \\server\share would perform network I/O, and \\.\ or \\?\GLOBALROOT
+    // names a device object rather than a file in the library. This is a
+    // lexical pre-filter only: the handle-bound check below stays
+    // authoritative, and it alone decides whether the opened file is inside
+    // the root.
+    const PathNamespace pathNamespace = ClassifyPathNamespace(path);
+    if (pathNamespace != PathNamespace::DriveAbsolute) {
+        return Result<FileHandle>::Err(
+            ErrorCode::InvalidPath,
+            pathNamespace == PathNamespace::Unc
+                ? "Path is a network path"
+                : "Path must be a normal local drive path");
     }
 
     Result<FileHandle> opened = Open(path);

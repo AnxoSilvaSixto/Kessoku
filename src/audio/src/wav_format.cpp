@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace kessoku::audio {
 
@@ -36,15 +37,19 @@ struct FmtChunkHeader {
 #pragma pack(pop)
 
 std::string NonPcmMessage(uint16_t audioFormat) {
+    if (audioFormat == 0xFFFE) {
+        return "WAV file uses WAVE_FORMAT_EXTENSIBLE; only plain PCM WAV "
+               "is supported";
+    }
     // snprintf returns the length it *would* have written. Cap it at what
     // actually fit in the buffer before constructing the string, otherwise
     // the message reads past buf.
     char buf[128];
     int len = snprintf(buf, sizeof(buf),
-        "WAV file uses non-PCM format (0x%x); only PCM is supported",
+        "WAV file uses non-PCM format (0x%x); only plain PCM WAV is supported",
         audioFormat);
     if (len < 0) {
-        return "WAV file uses non-PCM format; only PCM is supported";
+        return "WAV file uses non-PCM format; only plain PCM WAV is supported";
     }
     const size_t written = static_cast<size_t>(len) < sizeof(buf)
                                ? static_cast<size_t>(len)
@@ -58,6 +63,7 @@ struct ParsedWav {
     uint64_t dataSize = 0;
     bool hasFormat = false;
     bool hasData = false;
+    WavUnsupportedReason unsupported = WavUnsupportedReason::None;
 };
 
 bool ReadAt(HANDLE file, uint64_t offset, void* buffer, DWORD bytes) {
@@ -160,10 +166,13 @@ std::string ParseWavChunks(HANDLE file, bool requireData, ParsedWav& out) {
                 return "Invalid WAV file: cannot read fmt chunk";
             }
 
-            // Only support PCM (audioFormat == 1). An exact-container player
-            // has no conversion path for IEEE float, WAVE_FORMAT_EXTENSIBLE
-            // or any other coding.
+            // Only support plain PCM (audioFormat == 1). An exact-container
+            // player has no conversion path for IEEE float, WAVE_FORMAT_
+            // EXTENSIBLE, or any other coding.
             if (fmt.audioFormat != 1) {
+                out.unsupported = fmt.audioFormat == 0xFFFE
+                                      ? WavUnsupportedReason::ExtensibleFormat
+                                      : WavUnsupportedReason::NonPcmFormat;
                 return NonPcmMessage(fmt.audioFormat);
             }
             if (fmt.sampleRate == 0 || fmt.numChannels == 0 ||
@@ -251,22 +260,31 @@ WavValidation ParseWavFile(void* handle, WavFileInfo& out,
     ParsedWav parsed;
     error = ParseWavChunks(static_cast<HANDLE>(handle), true, parsed);
     if (!error.empty()) {
-        return WavValidation::Malformed;
+        out.unsupported = parsed.unsupported;
+        return parsed.unsupported != WavUnsupportedReason::None
+                   ? WavValidation::Unsupported
+                   : WavValidation::Malformed;
     }
 
     out.format = parsed.format;
     out.dataOffset = parsed.dataOffset;
     out.dataSize = parsed.dataSize;
+    out.unsupported = WavUnsupportedReason::None;
 
     // Exact PCM wire containers only. Anything else would need bit-depth
     // conversion, which the bit-perfect requirement forbids.
     const uint16_t bits = parsed.format.bitsPerSample;
     if (bits != 8 && bits != 16 && bits != 24 && bits != 32) {
-        error = "WAV bit depth has no exact exclusive-mode PCM container";
+        out.unsupported = WavUnsupportedReason::BitDepth;
+        error = "WAV bit depth " + std::to_string(bits) +
+                " has no exact exclusive-mode PCM container";
         return WavValidation::Unsupported;
     }
     if (parsed.format.channelCount == 0 || parsed.format.channelCount > 8) {
-        error = "WAV channel count not supported in exclusive mode";
+        out.unsupported = WavUnsupportedReason::ChannelCount;
+        error = "WAV channel count " +
+                std::to_string(parsed.format.channelCount) +
+                " not supported in exclusive mode";
         return WavValidation::Unsupported;
     }
 
@@ -277,6 +295,7 @@ WavValidation ParseWavFile(void* handle, WavFileInfo& out,
     const uint16_t expectedBlockAlign = static_cast<uint16_t>(
         parsed.format.channelCount * (parsed.format.bitsPerSample / 8));
     if (parsed.format.blockAlign != expectedBlockAlign) {
+        out.unsupported = WavUnsupportedReason::BlockAlignment;
         error = "WAV block alignment does not match its channel and bit "
                 "depth";
         return WavValidation::Unsupported;
