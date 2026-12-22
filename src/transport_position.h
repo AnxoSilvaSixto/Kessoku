@@ -16,6 +16,16 @@ namespace kessoku::ui {
 // track is (totalFrames is uint32_t and can exceed INT_MAX in theory).
 inline constexpr int kSeekScale = 1000;
 
+// Clamps a raw playback position (frames) into [0, total], the precondition
+// PositionToBar documents but does not enforce. The player can transiently
+// report position > total (end-of-track races), and an unclamped position
+// maps past kSeekScale. The result is always in [0, total]; total == 0
+// yields 0. Pure and constexpr-evaluable (proven by the test static_asserts).
+inline constexpr uint32_t ClampPosition(uint32_t position, uint32_t total)
+{
+    return (position > total) ? total : position;
+}
+
 // Maps a playback position (frames) in [0, total] onto the seek bar range
 // [0, kSeekScale]. Returns 0 when total == 0 (no division performed).
 inline int PositionToBar(uint32_t position, uint32_t total)
