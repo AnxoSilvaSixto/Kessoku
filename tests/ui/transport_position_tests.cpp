@@ -22,6 +22,7 @@ void Check(bool condition, const char* testName, const char* desc,
 #define CHECK(cond, desc) Check((cond), __func__, (desc), __LINE__)
 
 using kessoku::ui::BarToFrame;
+using kessoku::ui::ClampPosition;
 using kessoku::ui::FormatTrackTime;
 using kessoku::ui::kSeekScale;
 using kessoku::ui::PositionToBar;
@@ -82,6 +83,61 @@ void TestClamp() {
           "bar past scale clamps to total");
     CHECK(BarToFrame(1000000, kTotalMax) == kTotalMax,
           "large bar clamps to total, never above");
+}
+
+void TestClampPosition() {
+    // Compile-time proof the helper is constexpr-evaluable (F.4).
+    static_assert(kessoku::ui::ClampPosition(150, 100) == 100,
+                  "ClampPosition clamps at compile time");
+    static_assert(kessoku::ui::ClampPosition(50, 100) == 50,
+                  "ClampPosition passes through at compile time");
+
+    CHECK(ClampPosition(0, 100) == 0, "position 0 stays 0");
+    CHECK(ClampPosition(50, 100) == 50, "in-range position unchanged");
+    CHECK(ClampPosition(100, 100) == 100, "position == total unchanged");
+    CHECK(ClampPosition(101, 100) == 100, "position past total clamps to total");
+    CHECK(ClampPosition(0xFFFFFFFFu, 100) == 100,
+          "max position clamps to total");
+
+    // Zero-length file: every position clamps to 0 (no division involved).
+    CHECK(ClampPosition(0, 0) == 0, "position 0, total 0 -> 0");
+    CHECK(ClampPosition(12345, 0) == 0, "overrun with total 0 -> 0");
+    CHECK(ClampPosition(0xFFFFFFFFu, 0) == 0, "max position, total 0 -> 0");
+
+    CHECK(ClampPosition(kTotalMax, kTotalMax) == kTotalMax,
+          "max total unchanged");
+    CHECK(ClampPosition(kTotalMax, kTotal441) == kTotal441,
+          "max position clamps to a small total");
+
+    // Idempotent: clamping an already-clamped value is a no-op.
+    CHECK(ClampPosition(ClampPosition(1234, 1000), 1000) == 1000,
+          "clamp is idempotent");
+
+    // Why the helper exists: PositionToBar trusts its [0, total]
+    // precondition and does not clamp itself, so an overrun position
+    // (the player can transiently report position > total at end of
+    // track) maps past the bar scale. Clamping first restores the
+    // precondition and pins the bar at its end.
+    const uint32_t overrun = kTotal441 * 2;
+    CHECK(PositionToBar(overrun, kTotal441) > kSeekScale,
+          "unclamped overrun maps past the bar scale");
+    CHECK(PositionToBar(ClampPosition(overrun, kTotal441), kTotal441) == kSeekScale,
+          "clamped overrun maps to the bar's end");
+
+    // Randomized: results stay within [0, total] and are idempotent.
+    std::mt19937 rng(0x434C414Du);
+    bool ok = true;
+    for (int i = 0; i < 100000; ++i) {
+        const uint32_t total = static_cast<uint32_t>(rng());
+        const uint32_t position = static_cast<uint32_t>(rng());
+        const uint32_t clamped = ClampPosition(position, total);
+        const uint32_t expected = (position <= total) ? position : total;
+        if (clamped != expected || ClampPosition(clamped, total) != clamped) {
+            ok = false;
+            break;
+        }
+    }
+    CHECK(ok, "randomized clamps stay within [0, total] and are idempotent");
 }
 
 void TestMonotonic() {
@@ -203,6 +259,7 @@ int main() {
     TestEndpoints();
     TestZeroTotal();
     TestClamp();
+    TestClampPosition();
     TestMonotonic();
     TestRoundTrip();
     TestFormatTime();
