@@ -101,7 +101,6 @@ public:
           ownerThreadId_(other.ownerThreadId_),
           lastStreamError_(std::move(other.lastStreamError_)),
           stopReason_(other.stopReason_.load()),
-          devicePeriod100ns_(other.devicePeriod100ns_),
           state_(other.state_.load()) {
         // A live render thread captured `&other` when Play() started it, so
         // transferring that thread to a new Player would leave it reading
@@ -207,18 +206,29 @@ private:
     void SetLastStreamError(std::string message);
     void SetStopReason(StopReason reason);
 
-    // Fill one buffer from the WAV file and push it to the audio device.
+    // Fill one buffer from the source and push it to the audio device.
     // Returns true if there is more data to play, false at end of file or on
     // a terminal buffer error. A false return latches Stopped or DeviceLost
     // while still holding renderMutex_, so a concurrent Pause() cannot
     // publish Paused after the last render pass (see FinishStreamLocked).
     bool RenderIteration();
+    // Body of RenderIteration(); caller holds renderMutex_.
+    bool RenderLocked();
+    // Render-thread only: fill the first buffer and start the client.
+    // Returns false when the thread should exit.
+    bool StartStream();
 
-    // Latch the terminal state for a render-thread exit and let the last
-    // buffer play before stopping the client. Caller holds renderMutex_, so
-    // this cannot interleave with Pause() publishing Paused under the same
-    // lock. deviceGone selects DeviceLost instead of Stopped; reason is
-    // recorded for non-device-loss exits (CleanEndOfStream or SourceError).
+    // Play out everything already queued on the endpoint, starting the client
+    // first if the stream ended on the first fill. Caller holds renderMutex_.
+    // Returns an HRESULT (as int32_t, like the test hooks): failure when the
+    // client could not be started or the device went away.
+    int32_t DrainStreamLocked();
+
+    // Stop the client and latch the terminal state for a render-thread exit.
+    // Caller holds renderMutex_, so this cannot interleave with Pause()
+    // publishing Paused under the same lock. deviceGone selects DeviceLost
+    // instead of Stopped; reason is recorded for non-device-loss exits
+    // (CleanEndOfStream or SourceError).
     void FinishStreamLocked(bool deviceGone, StopReason reason);
 
     // Handle device invalidation: transition to DeviceLost state.
@@ -291,6 +301,11 @@ private:
     // still advance currentFrame_ after Pause() returned, making the paused
     // position move. Lock order: renderMutex_ -> positionMutex_.
     std::mutex renderMutex_;
+    // True once IAudioClient::Start() has succeeded for the queued audio.
+    // False until then, and again after a Seek(), which makes StartStream()
+    // flush and refill before restarting. Atomic because Seek() clears it
+    // while the render thread is running.
+    std::atomic<bool> clientStarted_{false};
 
     // Playback position, shared between the API thread (Play/Seek/Stop/
     // GetPosition) and the render thread (Open*/RenderIteration/ReadFrames).
@@ -342,11 +357,6 @@ private:
     // Terminal stop cause; atomic so GetStopReason() stays lock-free-safe
     // alongside the existing state_ reads. None until a run terminates.
     std::atomic<StopReason> stopReason_ = StopReason::None;
-    // Negotiated device period in 100-ns units, cached from Create() so the
-    // render thread's tail drain does not depend on a mid-teardown
-    // GetDevicePeriod() call succeeding.
-    int64_t devicePeriod100ns_ = 0;
-
     // Read/written from both the API thread and the render thread without
     // any higher-level lock, so atomic. Load/store only; transitions are
     // independent (no read-modify-write), so no CAS loop is needed.

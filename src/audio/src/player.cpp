@@ -444,13 +444,14 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
         uninitIfOwned();
         return core::Result<Player>::Err(
             HResultToErrorCode(hr),
-            "IsFormatSupported failed: 0x" + std::to_string(static_cast<unsigned long>(hr)));
+            "IsFormatSupported failed: " + FormatHResultText(hr));
     }
 
-    REFERENCE_TIME hnsMinPeriod = 0;
-    REFERENCE_TIME hnsDefaultPeriod = 0;
-    hr = pAudioClient->GetDevicePeriod(&hnsMinPeriod, &hnsDefaultPeriod);
-    if (FAILED(hr) || hnsMinPeriod <= 0 || hnsDefaultPeriod <= 0) {
+    // The buffer is one default device period (the first out parameter),
+    // which leaves more slack against underruns than the minimum period.
+    REFERENCE_TIME hnsBufferDuration = 0;
+    hr = pAudioClient->GetDevicePeriod(&hnsBufferDuration, nullptr);
+    if (FAILED(hr) || hnsBufferDuration <= 0) {
         pAudioClient->Release();
         pDevice->Release();
         pEnumerator->Release();
@@ -459,11 +460,6 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
             core::ErrorCode::AudioInitFailed,
             "Could not get device period");
     }
-    // Cache the default period for the render thread's tail drain; the
-    // minimum period remains the buffer-duration request below.
-    const REFERENCE_TIME devicePeriod100ns = hnsDefaultPeriod;
-
-    REFERENCE_TIME hnsBufferDuration = hnsMinPeriod;
 
     hr = pAudioClient->Initialize(
         AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -552,8 +548,7 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
         uninitIfOwned();
         return core::Result<Player>::Err(
             HResultToErrorCode(hr),
-            "IAudioClient::Initialize failed: 0x" +
-                std::to_string(static_cast<unsigned long>(hr)));
+            "IAudioClient::Initialize failed: " + FormatHResultText(hr));
     }
 
     UINT32 bufferFrameCount = 0;
@@ -630,7 +625,6 @@ core::Result<Player> Player::CreateImpl(std::wstring_view wavPath,
     player.ownsCom_ = ownsComInit;
     ownsComInit = false; // ownership transferred to the Player
     player.ownerThreadId_ = static_cast<uint32_t>(::GetCurrentThreadId());
-    player.devicePeriod100ns_ = static_cast<int64_t>(devicePeriod100ns);
 
     return core::Result<Player>::Ok(std::move(player));
 }
@@ -681,6 +675,7 @@ core::Status Player::Play() {
         // replacement; move-assigning over a joinable thread terminates.
         renderThread_.join();
     }
+    clientStarted_ = false;
 
     // Publish Playing before the new thread can observe state: the store is
     // sequenced before thread construction, and construction synchronizes
@@ -755,18 +750,33 @@ core::Status Player::Resume() {
             "Player not in Paused state");
     }
 
-    IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
-    HRESULT hr = pAc->Start();
-    if (FAILED(hr)) {
-        if (IsDeviceGone(hr)) {
-            HandleDeviceLost();
+    {
+        std::lock_guard<std::mutex> renderLock(renderMutex_);
+        // If the render thread has not started the client yet (a seek right
+        // after Play()), leave that to it: the first buffer must be filled
+        // first. Starting here would make its Start() fail.
+        if (clientStarted_) {
+            IAudioClient* pAc =
+                reinterpret_cast<IAudioClient*>(pAudioClient_);
+            const HRESULT hr = pAc->Start();
+            if (FAILED(hr)) {
+                if (IsDeviceGone(hr)) {
+                    HandleDeviceLost();
+                }
+                return core::Result<void>::Err(
+                    HResultToErrorCode(hr),
+                    "IAudioClient::Start failed");
+            }
         }
-        return core::Result<void>::Err(
-            HResultToErrorCode(hr),
-            "IAudioClient::Start failed");
+        // Do not overwrite a DeviceLost published by the paused poll.
+        PlaybackState expected = PlaybackState::Paused;
+        if (!state_.compare_exchange_strong(expected,
+                                            PlaybackState::Playing)) {
+            return core::Result<void>::Err(
+                core::ErrorCode::AudioInitFailed,
+                "Player not in Paused state");
+        }
     }
-
-    state_ = PlaybackState::Playing;
 
     // Wake the render thread out of the Paused poll. Do NOT touch hEvent_:
     // if the engine signaled a buffer while paused (including around
@@ -844,6 +854,7 @@ core::Status Player::Seek(uint32_t frameOffset) {
             }
             currentFrame_ = frameOffset;
         }
+        clientStarted_ = false;  // flush audio queued before the seek
         if (!wasPaused) {
             auto resumeStatus = Resume();
             if (resumeStatus.IsErr()) {
@@ -897,6 +908,7 @@ core::Status Player::Seek(uint32_t frameOffset) {
         currentFrame_ = frameOffset;
         filePosition_ = targetFilePosition;
     }
+    clientStarted_ = false;  // flush audio queued before the seek
     if (!wasPaused) {
         auto resumeStatus = Resume();
         if (resumeStatus.IsErr()) {
@@ -1070,40 +1082,7 @@ void Player::RenderThreadEntry() {
         }
     }
 
-    // Fill the first buffer before starting. A false result means the
-    // stream already ended (or hit a terminal buffer error) before Start():
-    // RenderIteration latched Stopped/DeviceLost under renderMutex_ and the
-    // client must not be started.
-    if (!RenderIteration()) {
-        return;
-    }
-
     IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
-    {
-        // Serialize Start with Pause(): Pause() publishes Paused and stops
-        // the client under renderMutex_. If it lands between the first fill
-        // and this call, starting here would leave the client running while
-        // the player is Paused. Resume() starts the client itself.
-        std::lock_guard<std::mutex> renderLock(renderMutex_);
-        if (state_.load() == PlaybackState::Playing) {
-            HRESULT hr = pAc->Start();
-            if (FAILED(hr)) {
-                // A dead device or dead audio service at startup must stay
-                // DeviceLost, distinct from a clean Stopped exit (same rule
-                // as the loop-exit preservation below).
-                if (IsDeviceGone(hr) ||
-                    state_.load() == PlaybackState::DeviceLost) {
-                    HandleDeviceLost();
-                } else {
-                    SetLastStreamError("Could not start audio playback: " +
-                                       FormatHResultText(hr));
-                    SetStopReason(StopReason::SourceError);
-                    state_ = PlaybackState::Stopped;
-                }
-                return;
-            }
-        }
-    }
 
     // hEvent_ is signaled by the audio engine when a buffer is ready (and
     // on device invalidation). hWakeEvent_ is this Player's private control
@@ -1133,6 +1112,12 @@ void Player::RenderThreadEntry() {
             const HRESULT qhr = pAc->GetCurrentPadding(&pad);
             if (IsDeviceGone(qhr)) {
                 HandleDeviceLost();
+                break;
+            }
+            continue;
+        }
+        if (!clientStarted_) {
+            if (!StartStream()) {
                 break;
             }
             continue;
@@ -1307,9 +1292,49 @@ uint32_t Player::ReadFrames(uint8_t* buffer, uint32_t maxFrames) {
     return bytesRead / bytesPerFrame_;
 }
 
+bool Player::StartStream() {
+    // Fill the first buffer and start the client as one step, so Pause() and
+    // Resume() can only land before the fill or after the start.
+    std::lock_guard<std::mutex> renderLock(renderMutex_);
+    if (state_.load() != PlaybackState::Playing) {
+        return true;  // Pause()/Stop() came first; the loop re-checks.
+    }
+    // After a Seek() or a replay the client still holds queued buffers. Drop
+    // them and any pending buffer signal: stale audio would play first, and a
+    // GetBuffer() would fail with no free buffer.
+    IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
+    pAc->Reset();
+    ResetEvent(reinterpret_cast<HANDLE>(hEvent_));
+    if (!RenderLocked()) {
+        return false;  // ended (or failed) on the first fill; already latched
+    }
+    const HRESULT hr = pAc->Start();
+    if (FAILED(hr)) {
+        // A dead device or dead audio service at startup must stay
+        // DeviceLost, distinct from a clean Stopped exit.
+        if (IsDeviceGone(hr)) {
+            HandleDeviceLost();
+        } else {
+            SetLastStreamError("Could not start audio playback: " +
+                               FormatHResultText(hr));
+            SetStopReason(StopReason::SourceError);
+            state_ = PlaybackState::Stopped;
+        }
+        return false;
+    }
+    clientStarted_ = true;
+    return true;
+}
+
 bool Player::RenderIteration() {
     std::lock_guard<std::mutex> renderLock(renderMutex_);
+    if (!clientStarted_) {
+        return true;  // a Seek() intervened; StartStream() refills first
+    }
+    return RenderLocked();
+}
 
+bool Player::RenderLocked() {
     // Pause() holds this same lock across its state store and Stop(), so an
     // iteration cannot start after Paused is published and cannot straddle
     // the stopped stream. Returning true keeps the caller's loop alive; it
@@ -1420,16 +1445,63 @@ bool Player::RenderIteration() {
     }
 
     if (!more) {
-        // End of stream. Latch the terminal state while still holding
-        // renderMutex_: Pause() publishes Paused under this same lock, so
-        // it cannot land between this last render pass and the state store.
-        // Otherwise a Pause() racing the end of the track could leave the
-        // player Paused with no render thread and no way for Resume() to
+        // End of stream. Drain and latch the terminal state while still
+        // holding renderMutex_: Pause() publishes Paused under this same
+        // lock, so it cannot land between this last render pass and the state
+        // store. Otherwise a Pause() racing the end of the track could leave
+        // the player Paused with no render thread and no way for Resume() to
         // restart the buffer-event stream.
-        FinishStreamLocked(false, streamFailed ? StopReason::SourceError
-                                              : StopReason::CleanEndOfStream);
+        const HRESULT drainHr = static_cast<HRESULT>(DrainStreamLocked());
+        const bool deviceGone = IsDeviceGone(drainHr);
+        if (FAILED(drainHr) && !deviceGone) {
+            SetLastStreamError("Could not start audio playback: " +
+                               FormatHResultText(drainHr));
+        }
+        FinishStreamLocked(deviceGone, streamFailed || FAILED(drainHr)
+                                           ? StopReason::SourceError
+                                           : StopReason::CleanEndOfStream);
     }
     return more;
+}
+
+int32_t Player::DrainStreamLocked() {
+    IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
+    IAudioRenderClient* pRC =
+        reinterpret_cast<IAudioRenderClient*>(pRenderClient_);
+
+    // A file no longer than one buffer ends on the first fill, before the
+    // client was started.
+    if (!clientStarted_) {
+        const HRESULT startHr = pAc->Start();
+        if (FAILED(startHr)) {
+            return static_cast<int32_t>(startHr);
+        }
+        clientStarted_ = true;
+    }
+
+    // The endpoint still holds the buffer just released and the one it is
+    // playing, so stopping now would cut off the end of the track. This is the
+    // exclusive-mode pattern from Microsoft Learn ("Exclusive-Mode Streams"):
+    // once the released buffer starts playing, queue silence behind it and
+    // wait one buffer duration. The wait is bounded so a stalled device
+    // cannot block Stop().
+    WaitForSingleObject(reinterpret_cast<HANDLE>(hEvent_), 200);
+
+    BYTE* pData = nullptr;
+    HRESULT hr = HookedGetBuffer(pRC, bufferFrameCount_, &pData);
+    if (SUCCEEDED(hr)) {
+        hr = HookedReleaseBuffer(pRC, bufferFrameCount_,
+                                 AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+    if (IsDeviceGone(hr)) {
+        return static_cast<int32_t>(hr);
+    }
+
+    const uint64_t bufferMs =
+        (uint64_t{bufferFrameCount_} * 1000 + format_.sampleRate - 1) /
+        format_.sampleRate;
+    Sleep(static_cast<DWORD>(bufferMs));
+    return S_OK;
 }
 
 void Player::FinishStreamLocked(bool deviceGone, StopReason reason) {
@@ -1441,39 +1513,10 @@ void Player::FinishStreamLocked(bool deviceGone, StopReason reason) {
         return;
     }
 
-    // Let the last buffer play before stopping the client so the final
-    // audio is not truncated. A concurrent Stop() also stores Stopped and
-    // then joins this thread before releasing the client, so the calls
-    // below remain safe and Stop() itself is idempotent. The period was
-    // validated and cached at Create(); fall back to a checked query only
-    // if a Player somehow lacks it.
+    // Any queued audio was already drained by the caller. A concurrent Stop()
+    // also stores Stopped and then joins this thread before releasing the
+    // client, so the calls below remain safe and Stop() itself is idempotent.
     IAudioClient* pAc = reinterpret_cast<IAudioClient*>(pAudioClient_);
-    int64_t period100ns = devicePeriod100ns_;
-    if (period100ns <= 0 && pAc != nullptr) {
-        REFERENCE_TIME queriedPeriod = 0;
-        const HRESULT periodHr =
-            pAc->GetDevicePeriod(nullptr, &queriedPeriod);
-        if (SUCCEEDED(periodHr) && queriedPeriod > 0) {
-            period100ns = static_cast<int64_t>(queriedPeriod);
-        }
-    }
-    if (period100ns <= 0) {
-        // Never pretend a clean end if the tail could not be drained; keep
-        // the failure diagnosable through the same error channel.
-        if (reason == StopReason::CleanEndOfStream) {
-            SetLastStreamError(
-                "Could not determine audio device period; tail drain "
-                "skipped");
-            reason = StopReason::SourceError;
-        }
-    } else {
-        const DWORD sleepMs =
-            static_cast<DWORD>(period100ns / 10000);
-        if (sleepMs > 0) {
-            Sleep(sleepMs);
-        }
-    }
-
     HRESULT stopHr = E_FAIL;
     if (pAc != nullptr) {
         stopHr = HookedStopAudioClient(pAc);

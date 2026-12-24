@@ -13,6 +13,7 @@
 #include <FLAC/stream_encoder.h>
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -349,14 +350,14 @@ bool QueryExclusiveBufferFramesOnThread(uint32_t sampleRate,
         return false;
     }
 
-    REFERENCE_TIME hnsMinPeriod = 0;
-    hr = pAudioClient->GetDevicePeriod(&hnsMinPeriod, nullptr);
+    // Same request as Player: one default device period.
+    REFERENCE_TIME hnsBufferDuration = 0;
+    hr = pAudioClient->GetDevicePeriod(&hnsBufferDuration, nullptr);
     if (FAILED(hr)) {
         cleanup();
         return false;
     }
 
-    REFERENCE_TIME hnsBufferDuration = hnsMinPeriod;
     hr = pAudioClient->Initialize(
         AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
         hnsBufferDuration, hnsBufferDuration,
@@ -1312,6 +1313,155 @@ int32_t DeviceInvalidatedGetBufferHook(void*, uint32_t, void** data) {
 
 int32_t FailStopAudioClientHook(void*) {
     return static_cast<int32_t>(E_FAIL);
+}
+
+// Pass-through hooks that record when audio data was last queued and when the
+// client was stopped. Written by the render thread, read after it finished.
+std::atomic<int64_t> gLastDataReleaseTicks{0};
+std::atomic<int64_t> gStopTicks{0};
+std::atomic<uint32_t> gLastReleaseFlags{0};
+
+int64_t NowTicks() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+int32_t RecordReleaseBufferHook(void* renderClient, uint32_t frames,
+                                uint32_t flags) {
+    if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0) {
+        gLastDataReleaseTicks = NowTicks();
+    }
+    gLastReleaseFlags = flags;
+    return static_cast<int32_t>(
+        static_cast<IAudioRenderClient*>(renderClient)
+            ->ReleaseBuffer(frames, flags));
+}
+
+int32_t RecordStopAudioClientHook(void* audioClient) {
+    gStopTicks = NowTicks();
+    return static_cast<int32_t>(
+        static_cast<IAudioClient*>(audioClient)->Stop());
+}
+
+// Test 39: at the end of a track the endpoint still holds the last buffer
+// queued plus the one playing. Stop() must wait for both, with silence queued
+// behind the data, or the end of the track is never heard.
+void RunEndOfStreamDrainTest() {
+    using kessoku::audio::PlaybackState;
+    using kessoku::audio::StopReason;
+    using kessoku::audio::detail::PlayerIoHooks;
+    using kessoku::audio::detail::SetPlayerIoHooksForTest;
+
+    UINT32 bufFrames = 0;
+    if (!QueryExclusiveBufferFrames(44100, 16, 2, bufFrames) ||
+        bufFrames == 0) {
+        ReportSkip("SKIP: end-of-stream drain test "
+                   "(no compatible exclusive-mode audio device)\n");
+        return;
+    }
+
+    std::wstring wavPath = CreateTempWav(L"\\kessoku_test_player40_", 44100,
+                                         16, 2, bufFrames * 4 + bufFrames / 2);
+    CHECK(!wavPath.empty(), "Create temp WAV for drain test");
+    if (wavPath.empty()) {
+        return;
+    }
+    auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
+    if (result.IsErr() && IsEnvironmentSkipCode(result.GetError().code)) {
+        ReportSkip("SKIP: end-of-stream drain test "
+                   "(no compatible exclusive-mode audio device)\n");
+    } else {
+        CHECK(result.IsOk(), "Player::Create for drain test");
+    }
+    if (result.IsOk()) {
+        auto player = std::move(result.Value());
+        gLastDataReleaseTicks = 0;
+        gStopTicks = 0;
+        PlayerIoHooks hooks{};
+        hooks.releaseBuffer = RecordReleaseBufferHook;
+        hooks.stopAudioClient = RecordStopAudioClientHook;
+        SetPlayerIoHooksForTest(&hooks);
+        CHECK(player.Play().IsOk(), "Play() for drain test");
+        for (int i = 0; i < 100; ++i) {
+            if (player.GetState() == PlaybackState::Stopped) {
+                break;
+            }
+            Sleep(50);
+        }
+        SetPlayerIoHooksForTest(nullptr);
+        CHECK(player.GetStopReason() == StopReason::CleanEndOfStream,
+              "Drain fixture ends cleanly");
+        CHECK(gLastReleaseFlags.load() == AUDCLNT_BUFFERFLAGS_SILENT,
+              "Silence is queued behind the last data buffer");
+
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        const double waitedMs =
+            static_cast<double>(gStopTicks.load() -
+                                gLastDataReleaseTicks.load()) *
+            1000.0 / static_cast<double>(frequency.QuadPart);
+        const double bufferMs = bufFrames * 1000.0 / 44100.0;
+        printf("[info] Test39 buffer=%.1f ms, stop %.1f ms after last data\n",
+               bufferMs, waitedMs);
+        // Data queued right after a buffer event finishes two buffers later.
+        CHECK(waitedMs >= 1.5 * bufferMs,
+              "Stop waits for the queued audio to play");
+
+        (void)player.Stop();
+    }
+    CleanupTempWav(wavPath);
+}
+
+// Test 40: a seek restarts the stream from the render thread. Right after
+// Play(), mid-stream or while paused, it must not make that thread fail.
+void RunSeekRestartTest() {
+    using kessoku::audio::PlaybackState;
+    using kessoku::audio::StopReason;
+    std::wstring wavPath =
+        CreateTempWav(L"\\kessoku_test_player41_", 44100, 16, 2, 8820);
+    CHECK(!wavPath.empty(), "Create temp WAV for seek test");
+    if (wavPath.empty()) {
+        return;
+    }
+    // 20 runs seek right after Play(); 10 more seek mid-stream, every other
+    // one of those while paused.
+    for (int run = 0; run < 30; ++run) {
+        auto result = kessoku::audio::Player::CreateUnchecked(wavPath);
+        if (result.IsErr()) {
+            if (IsEnvironmentSkipCode(result.GetError().code)) {
+                ReportSkip("SKIP: seek test "
+                           "(no compatible exclusive-mode audio device)\n");
+            } else {
+                CHECK(false, "Player::Create for seek test");
+            }
+            break;
+        }
+        auto player = std::move(result.Value());
+        CHECK(player.Play().IsOk(), "Play() for seek test");
+        const bool midStream = run >= 20;
+        const bool paused = midStream && run % 2 == 1;
+        if (midStream) {
+            Sleep(30);
+        }
+        if (paused) {
+            CHECK(player.Pause().IsOk(), "Pause() before a mid-stream seek");
+        }
+        CHECK(player.Seek(1000).IsOk(), "Seek() during the stream");
+        if (paused) {
+            CHECK(player.Resume().IsOk(), "Resume() after a paused seek");
+        }
+        for (int i = 0; i < 200; ++i) {
+            if (player.GetState() == PlaybackState::Stopped) {
+                break;
+            }
+            Sleep(5);
+        }
+        CHECK(player.GetStopReason() == StopReason::CleanEndOfStream,
+              "A seek still ends cleanly");
+        (void)player.Stop();
+    }
+    CleanupTempWav(wavPath);
 }
 
 void RunPlayerIoFailureTests() {
@@ -2648,6 +2798,17 @@ int main() {
                           kessoku::audio::PlaybackState::Playing,
                       "State is Playing after replay");
 
+                for (int i = 0; i < 100; ++i) {
+                    if (player.GetState() ==
+                        kessoku::audio::PlaybackState::Stopped) {
+                        break;
+                    }
+                    Sleep(50);
+                }
+                CHECK(player.GetStopReason() ==
+                          kessoku::audio::StopReason::CleanEndOfStream,
+                      "Replay reaches a clean end");
+
                 (void)player.Stop();
             }
 
@@ -2941,13 +3102,11 @@ int main() {
     // must release exactly NumFramesRequested from the preceding GetBuffer
     // (the buffer is pre-silenced via memset; only the reported count was
     // wrong). Every track whose length is not an exact multiple of the
-    // negotiated buffer lost its final sub-buffer silently. Invisible to
-    // state/position testing by construction (position advances before
-    // ReleaseBuffer; failure still lands in Stopped), so this test
-    // exercises misaligned WAV+FLAC fixtures to natural EOS while the
-    // instrumented player log proves the final ReleaseBuffer carries the
-    // full buffer size with S_OK. Buffer size is queried the way Player
-    // itself does (GetBufferSize); never hardcoded or assumed.
+    // negotiated buffer lost its final sub-buffer silently. Position and
+    // state cannot see that (position advances before ReleaseBuffer; failure
+    // still lands in Stopped), but the stop reason can: a rejected release
+    // records SourceError. Buffer size is queried the way Player itself does
+    // (GetBufferSize); never hardcoded or assumed.
     {
         const uint32_t kRate = 44100;
         const uint16_t kBits = 16;
@@ -3010,6 +3169,9 @@ int main() {
                               "Misaligned WAV finishes naturally to Stopped");
                         CHECK(player.GetPosition() == total,
                               "Misaligned WAV position reaches total");
+                        CHECK(player.GetStopReason() ==
+                                  kessoku::audio::StopReason::CleanEndOfStream,
+                              "Misaligned WAV ends cleanly");
 
                         (void)player.Stop();
                     }
@@ -3057,6 +3219,9 @@ int main() {
                               "Misaligned FLAC finishes naturally to Stopped");
                         CHECK(player.GetPosition() == total,
                               "Misaligned FLAC position reaches total");
+                        CHECK(player.GetStopReason() ==
+                                  kessoku::audio::StopReason::CleanEndOfStream,
+                              "Misaligned FLAC ends cleanly");
 
                         (void)player.Stop();
                     }
@@ -3226,6 +3391,12 @@ int main() {
     // --- Tests 36-38: deterministic WAV seek/read fault injection and the
     // --- clean-end stop reason ---
     RunPlayerIoFailureTests();
+
+    // --- Test 39: the end of a track is played before the client stops ---
+    RunEndOfStreamDrainTest();
+
+    // --- Test 40: seek restarts the stream cleanly ---
+    RunSeekRestartTest();
 
     std::wprintf(L"\n=== Results: %d failures ===\n", gFailures);
     return SuiteExitCode(gFailures);
