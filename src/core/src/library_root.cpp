@@ -39,7 +39,9 @@ std::wstring ResolveFinalPath(std::wstring_view path,
         *isDirectory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     }
 
-    std::array<WCHAR, kPathBufferSize> buf{};
+    // Not value-initialized, as in FileHandle::FinalPath: only the characters
+    // the API reports are read, and this runs once per scanned file.
+    std::array<WCHAR, kPathBufferSize> buf;
     DWORD result = GetFinalPathNameByHandleW(h, buf.data(),
                                               static_cast<DWORD>(buf.size()),
                                               FILE_NAME_NORMALIZED |

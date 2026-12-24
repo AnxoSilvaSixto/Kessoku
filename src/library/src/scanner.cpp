@@ -97,60 +97,38 @@ void ScanDirectory(const std::filesystem::path& dir, ScanContext& context,
 
         const std::filesystem::directory_entry entry = *it;
 
-        std::error_code entryEc;
-        bool isDir = entry.is_directory(entryEc);
-        if (entryEc) {
-            context.AddIssue(entry.path(), DescribeErrorCode(entryEc),
-                             ScanIssueKind::EntryUnreadable);
-        } else {
-            entryEc.clear();
-            bool isFile = entry.is_regular_file(entryEc);
-            if (entryEc) {
-                context.AddIssue(entry.path(), DescribeErrorCode(entryEc),
-                                 ScanIssueKind::EntryUnreadable);
-            } else if (isDir || isFile) {
-                // GetFileAttributesW can fail even though the directory
-                // entry itself was readable. Treat an unreadable attribute
-                // as a skip: the earlier fail-open test treated it as "not a
-                // reparse point" and recursed, so enumeration could leave
-                // the root, contradicting the rule that every runtime path
-                // is checked before any file operation.
-                const DWORD attrs = GetFileAttributesW(entry.path().c_str());
-                if (attrs == INVALID_FILE_ATTRIBUTES) {
-                    context.AddIssue(
-                        entry.path(),
-                        core::WideToUtf8(
-                            GetErrorDescription(GetLastError())),
-                        ScanIssueKind::AttributesUnreadable);
-                } else if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
-                    // Directories: a junction or symlink may target another
-                    // location entirely. Files: following one that targets
-                    // another file in the library would list the same track
-                    // twice. Skip reparse points uniformly.
-                    context.AddIssue(entry.path(),
-                                     "reparse point (not followed)",
-                                     ScanIssueKind::ReparsePoint);
-                } else if (isDir) {
-                    ScanDirectory(entry.path(), context, false);
-                    if (context.result.cancelled) {
-                        return;
-                    }
-                } else {
-                    if (kessoku::audio::ExpectedFormatFromExtension(
-                            entry.path().wstring()) !=
-                        kessoku::audio::SourceFormat::Unknown) {
-                        if (context.root.Contains(entry.path().wstring())) {
-                            context.result.files.push_back(entry.path());
-                            ++context.filesFound;
-                            context.ReportProgress();
-                        } else {
-                            context.AddIssue(
-                                entry.path(),
-                                "resolved outside library root",
-                                ScanIssueKind::OutsideRoot);
-                        }
-                    }
-                }
+        // Read the entry's own attributes before anything that could follow
+        // it: directory_entry::is_directory() and is_regular_file() follow
+        // reparse points, and a symlink may point at a network share. A
+        // failed attribute read is a skip, never "not a reparse point".
+        const DWORD attrs = GetFileAttributesW(entry.path().c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            context.AddIssue(
+                entry.path(),
+                core::WideToUtf8(GetErrorDescription(GetLastError())),
+                ScanIssueKind::AttributesUnreadable);
+        } else if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+            // Directories: a junction or symlink may target another location
+            // entirely. Files: following one that targets another file in
+            // the library would list the same track twice. Skip reparse
+            // points uniformly.
+            context.AddIssue(entry.path(), "reparse point (not followed)",
+                             ScanIssueKind::ReparsePoint);
+        } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+            ScanDirectory(entry.path(), context, false);
+            if (context.result.cancelled) {
+                return;
+            }
+        } else if (kessoku::audio::ExpectedFormatFromExtension(
+                       entry.path().wstring()) !=
+                   kessoku::audio::SourceFormat::Unknown) {
+            if (context.root.Contains(entry.path().wstring())) {
+                context.result.files.push_back(entry.path());
+                ++context.filesFound;
+                context.ReportProgress();
+            } else {
+                context.AddIssue(entry.path(), "resolved outside library root",
+                                 ScanIssueKind::OutsideRoot);
             }
         }
 

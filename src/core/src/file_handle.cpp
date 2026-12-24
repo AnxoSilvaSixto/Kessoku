@@ -73,7 +73,9 @@ Result<FileHandle> FileHandle::Open(std::wstring_view path) {
         nullptr);
 
     if (h == INVALID_HANDLE_VALUE) {
-        return Result<FileHandle>::Err(MapOpenError(GetLastError()),
+        // Read the error first: building the message calls other APIs.
+        const DWORD error = GetLastError();
+        return Result<FileHandle>::Err(MapOpenError(error),
                                        DescribeOpenFailure(path));
     }
 
